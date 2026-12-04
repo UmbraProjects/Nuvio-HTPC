@@ -73,7 +73,7 @@ object IptvPlaybackSession {
         alternates: Map<Int, List<IptvChannel>>,
     ): List<IptvStreamCandidate> {
         val others = alternates[channel.uid].orEmpty()
-        if (others.isEmpty() || playlist.type == IptvPlaylistType.Stalker) return own
+        if (others.isEmpty() || playlist.type == IptvPlaylistType.Stalker || playlist.type == IptvPlaylistType.Addon) return own
         return (own + others.flatMap { candidatesFor(playlist, it) }).distinctBy { it.url }
     }
 
@@ -141,14 +141,18 @@ object IptvPlaybackSession {
         return current.candidates[next].url
     }
 
-    /** Whether opening [channel] means asking its portal for a link first, because links expire. */
+    /** Whether opening [channel] means asking its portal or add-on for a link first. */
     fun needsLink(playlist: IptvPlaylist, channel: IptvChannel): Boolean =
-        playlist.type == IptvPlaylistType.Stalker && StalkerUrls.needsLink(channel.url)
+        (playlist.type == IptvPlaylistType.Stalker && StalkerUrls.needsLink(channel.url)) ||
+            playlist.type == IptvPlaylistType.Addon
 
-    /** Asks the playing playlist's portal for [channel]'s link now. */
+    /** Asks the playing playlist's portal or add-on for [channel]'s link now. */
     suspend fun linkCandidates(channel: IptvChannel): List<IptvStreamCandidate> {
         val current = _active.value ?: return emptyList()
-        return StalkerClient.streamCandidates(current.playlist, channel)
+        return when (current.playlist.type) {
+            IptvPlaylistType.Addon -> IptvAddonClient.streamCandidates(current.playlist, channel)
+            else -> StalkerClient.streamCandidates(current.playlist, channel)
+        }
     }
 
     fun needsLink(channel: IptvChannel): Boolean = _active.value?.let { needsLink(it.playlist, channel) } == true
@@ -312,7 +316,10 @@ object IptvPlaybackRequests {
         linkJob?.cancel()
         if (IptvPlaybackSession.needsLink(playlist, channel)) {
             linkJob = scope.launch {
-                val candidates = StalkerClient.streamCandidates(playlist, channel)
+                val candidates = when (playlist.type) {
+                    IptvPlaylistType.Addon -> IptvAddonClient.streamCandidates(playlist, channel)
+                    else -> StalkerClient.streamCandidates(playlist, channel)
+                }
                 IptvPlaybackSession.launchFor(playlist, channel, zapList, candidates, alternates)?.let { _requests.tryEmit(it) }
             }
             return true

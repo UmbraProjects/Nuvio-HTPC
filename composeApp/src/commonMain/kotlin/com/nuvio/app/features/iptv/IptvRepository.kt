@@ -812,7 +812,7 @@ object IptvRepository {
                     val account = XtreamClient.account(clean)
                     IptvTestResult(account = account, channelCount = null)
                 }
-                IptvPlaylistType.M3u, IptvPlaylistType.Stalker -> {
+                IptvPlaylistType.M3u, IptvPlaylistType.Stalker, IptvPlaylistType.Addon -> {
                     val content = IptvSources.loadPlaylist(clean)
                     IptvTestResult(account = null, channelCount = content.channels.size)
                 }

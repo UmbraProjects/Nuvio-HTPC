@@ -334,7 +334,7 @@ object IptvCatchup {
     fun source(playlist: IptvPlaylist, channel: IptvMergedChannel): IptvChannel? = when (playlist.type) {
         IptvPlaylistType.Xtream -> channel.sources.firstOrNull { it.archiveDays > 0 && it.streamId != null }
         IptvPlaylistType.M3u -> channel.sources.firstOrNull { it.archiveDays > 0 && IptvM3uCatchup.supports(it) }
-        IptvPlaylistType.Stalker -> null
+        IptvPlaylistType.Stalker, IptvPlaylistType.Addon -> null
     }
 
     /** Whether [entry] has begun and is still inside the days the provider keeps. */
@@ -373,7 +373,7 @@ object IptvCatchup {
                 IptvCatchupLink(url, start, IptvStreamFormat.TS)
             }
             IptvPlaylistType.M3u -> IptvM3uCatchup.link(source, from, entry.endMs, nowMs)
-            IptvPlaylistType.Stalker -> null
+            IptvPlaylistType.Stalker, IptvPlaylistType.Addon -> null
         }
     }
 }

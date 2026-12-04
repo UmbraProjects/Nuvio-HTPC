@@ -4155,6 +4155,7 @@
     <string name="iptv_playlist_type_xtream">Xtream</string>
     <string name="iptv_playlist_type_m3u">M3U link</string>
     <string name="iptv_playlist_type_stalker">Stalker portal</string>
+    <string name="iptv_playlist_type_addon">Add-on</string>
     <string name="iptv_playlist_summary_channels">%1$s · %2$d channels</string>
     <string name="iptv_playlist_summary_not_loaded">%1$s · not loaded yet</string>
     <string name="iptv_playlist_summary_loading">%1$s · updating…</string>
@@ -4186,6 +4187,10 @@
     <string name="iptv_playlist_missing_fields">Fill in the server, username and password.</string>
     <string name="iptv_playlist_missing_url">Enter the playlist URL.</string>
     <string name="iptv_playlist_missing_stalker">Enter the portal URL and a MAC such as 00:1A:79:12:34:56.</string>
+    <string name="iptv_playlist_missing_addon">Pick a channel list from an installed add-on.</string>
+    <string name="iptv_playlist_addon_catalog">Channel list</string>
+    <string name="iptv_playlist_addon_catalog_description">Pick a Live TV channel list offered by an installed add-on.</string>
+    <string name="iptv_playlist_addon_empty">No installed add-ons offer Live TV channel lists. Install one in Add-ons first (for example Pengu Play or CNCVerse Bridge).</string>
     <string name="iptv_test_ok_channels">Connected. %1$d channels found.</string>
     <string name="iptv_test_ok_account">Connected. Account %1$s, up to %2$d connections.</string>
     <string name="iptv_test_ok_account_expires">Connected. Account %1$s, up to %2$d connections, expires %3$s.</string>

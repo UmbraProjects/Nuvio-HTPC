@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.ui.NuvioModalDialog
 import com.nuvio.app.core.ui.nuvio
+import com.nuvio.app.features.addons.AddonRepository
+import com.nuvio.app.features.iptv.IptvAddonClient
 import com.nuvio.app.features.iptv.IptvBrakeRules
 import com.nuvio.app.features.iptv.IptvWeedRules
 import com.nuvio.app.features.iptv.IptvDecide
@@ -62,6 +64,7 @@ import nuvio.composeapp.generated.resources.iptv_playlist_epg_url_description
 import nuvio.composeapp.generated.resources.iptv_playlist_identity_description
 import nuvio.composeapp.generated.resources.iptv_playlist_mac
 import nuvio.composeapp.generated.resources.iptv_playlist_mac_description
+import nuvio.composeapp.generated.resources.iptv_playlist_missing_addon
 import nuvio.composeapp.generated.resources.iptv_playlist_missing_fields
 import nuvio.composeapp.generated.resources.iptv_playlist_missing_stalker
 import nuvio.composeapp.generated.resources.iptv_playlist_missing_url
@@ -80,6 +83,10 @@ import nuvio.composeapp.generated.resources.iptv_playlist_summary_not_loaded
 import nuvio.composeapp.generated.resources.iptv_playlist_test
 import nuvio.composeapp.generated.resources.iptv_playlist_testing
 import nuvio.composeapp.generated.resources.iptv_playlist_type
+import nuvio.composeapp.generated.resources.iptv_playlist_addon_catalog
+import nuvio.composeapp.generated.resources.iptv_playlist_addon_catalog_description
+import nuvio.composeapp.generated.resources.iptv_playlist_addon_empty
+import nuvio.composeapp.generated.resources.iptv_playlist_type_addon
 import nuvio.composeapp.generated.resources.iptv_playlist_type_m3u
 import nuvio.composeapp.generated.resources.iptv_playlist_type_stalker
 import nuvio.composeapp.generated.resources.iptv_playlist_type_xtream
@@ -578,10 +585,11 @@ private fun playlistTypeLabel(type: IptvPlaylistType): String = when (type) {
     IptvPlaylistType.Xtream -> stringResource(Res.string.iptv_playlist_type_xtream)
     IptvPlaylistType.M3u -> stringResource(Res.string.iptv_playlist_type_m3u)
     IptvPlaylistType.Stalker -> stringResource(Res.string.iptv_playlist_type_stalker)
+    IptvPlaylistType.Addon -> stringResource(Res.string.iptv_playlist_type_addon)
 }
 
 private fun playlistHost(playlist: IptvPlaylist): String? {
-    val raw = (if (playlist.type == IptvPlaylistType.M3u) playlist.url else playlist.server)?.trim() ?: return null
+    val raw = (if (playlist.type == IptvPlaylistType.M3u || playlist.type == IptvPlaylistType.Addon) playlist.url else playlist.server)?.trim() ?: return null
     val withScheme = if ("://" in raw) raw else "http://$raw"
     return runCatching { URI(withScheme).host }.getOrNull()?.takeIf { it.isNotBlank() }
 }
@@ -614,6 +622,10 @@ private fun IptvPlaylistDialog(
     var deviceId by remember { mutableStateOf(initial.deviceId.orEmpty()) }
     var deviceId2 by remember { mutableStateOf(initial.deviceId2.orEmpty()) }
     var signature by remember { mutableStateOf(initial.signature.orEmpty()) }
+    var addonType by remember { mutableStateOf(initial.addonType.orEmpty()) }
+    var addonCatalog by remember { mutableStateOf(initial.addonCatalog.orEmpty()) }
+    val addonsState by AddonRepository.uiState.collectAsStateWithLifecycle()
+    val addonChoices = remember(addonsState.addons) { IptvAddonClient.channelLists(addonsState.addons) }
     var status by remember { mutableStateOf<IptvDialogStatus?>(null) }
     var confirmingDelete by remember { mutableStateOf(false) }
 
@@ -622,21 +634,24 @@ private fun IptvPlaylistDialog(
         type = type,
         name = name,
         // Only the fields of the chosen type are kept, so switching type leaves nothing stale behind.
-        server = server.takeIf { type != IptvPlaylistType.M3u },
-        username = username.takeIf { type != IptvPlaylistType.M3u },
+        server = server.takeIf { type == IptvPlaylistType.Xtream || type == IptvPlaylistType.Stalker },
+        username = username.takeIf { type == IptvPlaylistType.Xtream || type == IptvPlaylistType.Stalker },
         password = password.takeIf { type == IptvPlaylistType.Xtream },
-        url = url.takeIf { type == IptvPlaylistType.M3u },
+        url = url.takeIf { type == IptvPlaylistType.M3u || type == IptvPlaylistType.Addon },
         epgUrl = epgUrl,
         serial = serial.takeIf { type == IptvPlaylistType.Stalker },
         deviceId = deviceId.takeIf { type == IptvPlaylistType.Stalker },
         deviceId2 = deviceId2.takeIf { type == IptvPlaylistType.Stalker },
         signature = signature.takeIf { type == IptvPlaylistType.Stalker },
+        addonType = addonType.takeIf { type == IptvPlaylistType.Addon },
+        addonCatalog = addonCatalog.takeIf { type == IptvPlaylistType.Addon },
     )
 
     fun complete(): Boolean = when (type) {
         IptvPlaylistType.Xtream -> server.isNotBlank() && username.isNotBlank() && password.isNotEmpty()
         IptvPlaylistType.M3u -> url.isNotBlank()
         IptvPlaylistType.Stalker -> server.isNotBlank() && StalkerIdentity.normalizeMac(username) != null
+        IptvPlaylistType.Addon -> url.isNotBlank() && addonType.isNotBlank() && addonCatalog.isNotBlank()
     }
 
     val testing = status == IptvDialogStatus.Testing
@@ -736,6 +751,7 @@ private fun IptvPlaylistDialog(
                         SettingsChoiceOption(IptvPlaylistType.Xtream, stringResource(Res.string.iptv_playlist_type_xtream)),
                         SettingsChoiceOption(IptvPlaylistType.M3u, stringResource(Res.string.iptv_playlist_type_m3u)),
                         SettingsChoiceOption(IptvPlaylistType.Stalker, stringResource(Res.string.iptv_playlist_type_stalker)),
+                        SettingsChoiceOption(IptvPlaylistType.Addon, stringResource(Res.string.iptv_playlist_type_addon)),
                     ),
                     selectedValue = type,
                     enabled = true,
@@ -837,6 +853,37 @@ private fun IptvPlaylistDialog(
                         onValueChange = { signature = it; status = null },
                     )
                 }
+                IptvPlaylistType.Addon -> {
+                    if (addonChoices.isEmpty()) {
+                        SettingsSubtext(
+                            text = stringResource(Res.string.iptv_playlist_addon_empty),
+                            isTablet = isTablet,
+                            modifier = Modifier.padding(horizontal = if (isTablet) 20.dp else 16.dp, vertical = 8.dp),
+                        )
+                    } else {
+                        val selectedKey = "$url|$addonType|$addonCatalog"
+                        SettingsChoiceRow(
+                            title = stringResource(Res.string.iptv_playlist_addon_catalog),
+                            description = stringResource(Res.string.iptv_playlist_addon_catalog_description),
+                            options = addonChoices.map { choice ->
+                                val key = "${choice.addon.manifestUrl}|${choice.catalog.type}|${choice.catalog.id}"
+                                SettingsChoiceOption(key, "${choice.listName} (${choice.addonName})")
+                            },
+                            selectedValue = selectedKey,
+                            isTablet = isTablet,
+                            onSelected = { key ->
+                                val picked = addonChoices.firstOrNull {
+                                    "${it.addon.manifestUrl}|${it.catalog.type}|${it.catalog.id}" == key
+                                } ?: return@SettingsChoiceRow
+                                url = picked.addon.manifestUrl
+                                addonType = picked.catalog.type
+                                addonCatalog = picked.catalog.id
+                                if (name.isBlank()) name = picked.listName
+                                status = null
+                            },
+                        )
+                    }
+                }
             }
             SettingsTextRow(
                 title = stringResource(Res.string.iptv_playlist_epg_url),
@@ -854,6 +901,7 @@ private fun IptvPlaylistDialog(
                             IptvPlaylistType.Xtream -> Res.string.iptv_playlist_missing_fields
                             IptvPlaylistType.M3u -> Res.string.iptv_playlist_missing_url
                             IptvPlaylistType.Stalker -> Res.string.iptv_playlist_missing_stalker
+                            IptvPlaylistType.Addon -> Res.string.iptv_playlist_missing_addon
                         },
                     ) to true
                     is IptvDialogStatus.Failed -> iptvErrorText(current.error) to true

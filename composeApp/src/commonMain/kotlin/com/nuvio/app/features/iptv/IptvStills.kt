@@ -56,7 +56,7 @@ internal object IptvStills {
                     val uid = ch.primary.uid
                     (now - (_stills.value[uid]?.at ?: 0L)) >= REFRESH_MS && (now - (failedAt[uid] ?: 0L)) >= RETRY_MS
                 }.minByOrNull { _stills.value[it.primary.uid]?.at ?: 0L }
-                if (due == null || pl.type == IptvPlaylistType.Stalker || IptvPlaybackSession.active.value != null) {
+                if (due == null || pl.type == IptvPlaylistType.Stalker || pl.type == IptvPlaylistType.Addon || IptvPlaybackSession.active.value != null) {
                     delay(IDLE_MS)
                     continue
                 }
