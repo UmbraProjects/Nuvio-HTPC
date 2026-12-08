@@ -22,17 +22,20 @@ object IptvProgrammeKind {
     const val NEWS = "news"
     const val KIDS = "kids"
 
-    private val film = listOf("movie", "film", "cinema")
+    private val ACCENTS = Regex("""\p{Mn}+""")
+
+    private val film = listOf("movie", "film", "cinema", "filme", "pelicula", "cine")
     private val sport = listOf(
         "sport", "football", "soccer", "rugby", "cricket", "tennis", "golf", "boxing", "motorsport", "formula",
         "basketball", "baseball", "darts", "snooker", "cycling", "athletics", "hockey", "racing", "wrestling", "martial",
+        "esporte", "deporte", "futebol", "futbol", "luta", "basquete", "volei", "tenis", "corrida", "jogos",
     )
-    private val news = listOf("news", "current affairs")
-    private val kids = listOf("children", "kids")
+    private val news = listOf("news", "current affairs", "noticia", "jornalismo", "jornal")
+    private val kids = listOf("children", "kids", "infantil", "desenho", "ninos")
 
     /** The kind [category] names, or null. "Sports documentary" style categories count as what they are about. */
     fun of(category: String): String? {
-        val text = category.lowercase()
+        val text = ACCENTS.replace(Normalizer.normalize(category, Normalizer.Form.NFKD), "").lowercase()
         return when {
             sport.any { it in text } -> SPORT
             film.any { it in text } -> FILM
@@ -64,14 +67,17 @@ object IptvOnNow {
     const val SOON_MS = 30 * 60_000L
 
     private const val MINUTE = 60_000L
-    private val filmPlace = Regex("""\b(movies?|films?|cinema|cine|kino)\b""")
-    private val sportPlace = Regex("""\b(sports?|espn|dazn|eurosport|bein|racing|golf|cricket|nba|wnba|nfl|nhl|mlb|ufc|wwe|f1|tennis|football|futbol|rugby)\b""")
-    private val filmLead = Regex("""^\s*(film|movie)\s*[:\-]\s*""", RegexOption.IGNORE_CASE)
-    private val titleLead = Regex("""^\s*(new|live|film|movie|premiere)\s*[:\-]\s*""", RegexOption.IGNORE_CASE)
+    private val ACCENTS = Regex("""\p{Mn}+""")
+    private val filmPlace = Regex("""\b(movies?|films?|filmes?|peliculas?|cinema|cine|kino|telecine|hbo|megapix|cinemax|tcm|amc)\b""")
+    private val sportPlace = Regex("""\b(sports?|esportes?|deportes?|espn|dazn|eurosport|bein|racing|golf|cricket|nba|wnba|nfl|nhl|mlb|ufc|wwe|f1|tennis|tenis|football|futebol|futbol|rugby|sportv|premiere|combate|bandsports|band sports|caze ?tv|xsports|nsports|sportynet|lutas|jogos)\b""")
+    private val filmLead = Regex("""^\s*(film|movie|filme|pelicula)\s*[:\-]\s*""", RegexOption.IGNORE_CASE)
+    private val titleLead = Regex("""^\s*(new|live|ao vivo|en vivo|film|movie|filme|premiere|estreia)\s*[:\-]\s*""", RegexOption.IGNORE_CASE)
     private val titleYear = Regex("""\s*[(\[]\s*((?:19|20)\d{2})\s*[)\]]\s*$""")
-    private val versus = Regex("""\b(v|vs|versus)\b""")
+    private val versus = Regex("""\b(v|vs|versus|x)\b""")
 
-    private fun place(programme: IptvChannelNow): String = (programme.channel.primary.name + " " + programme.categoryName).lowercase()
+    private fun fold(text: String): String = ACCENTS.replace(Normalizer.normalize(text, Normalizer.Form.NFKD), "").lowercase()
+
+    private fun place(programme: IptvChannelNow): String = fold(programme.channel.primary.name + " " + programme.categoryName)
 
     /**
      * Whether [entry] is a film: the guide says so, its title says so ("Film: Heat"), or it is feature length on a
@@ -94,9 +100,13 @@ object IptvOnNow {
 
     /** Sport that is an event rather than a studio show: "Live: ...", or one side against another. */
     fun looksLikeEvent(title: String): Boolean {
-        val text = title.lowercase()
+        val text = fold(title)
         // fork:live-tv-us-sports - US guides write "Away at Home" / "AWY @ HOM" instead of a versus.
-        return text.startsWith("live") || versus.containsMatchIn(text) || IptvTeamRules.teamsIn(title, null).isNotEmpty()
+        return text.startsWith("live") ||
+            text.startsWith("ao vivo") ||
+            text.startsWith("en vivo") ||
+            versus.containsMatchIn(text) ||
+            IptvTeamRules.teamsIn(title, null).isNotEmpty()
     }
 
     /** A guide title as something to look up: "New: Heat (1995)" is "Heat", 1995. */
