@@ -11,12 +11,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import co.touchlab.kermit.Logger
 import com.nuvio.app.features.iptv.IptvChannel
+import com.nuvio.app.features.iptv.IptvChannelMerge
 import com.nuvio.app.features.iptv.IptvEpgRepository
 import com.nuvio.app.features.iptv.IptvChannelNow
 import com.nuvio.app.features.iptv.IptvMergedChannel
 import com.nuvio.app.features.iptv.IptvOnDemand
 import com.nuvio.app.features.iptv.IptvOnNow
 import com.nuvio.app.features.iptv.IptvProgrammeKind
+import com.nuvio.app.features.iptv.IptvRegions
 import com.nuvio.app.features.iptv.IptvGroups
 import com.nuvio.app.features.iptv.IptvRepository
 import com.nuvio.app.features.iptv.IptvBrakeAnswer
@@ -247,7 +249,10 @@ private fun PlayerScreenRuntime.BindIptvStallReconnect() {
             // fork:live-tv-on-now - reopening a recording would start the programme again; leave it to buffer.
             val recording = IptvPlaybackSession.active.value?.catchup != null
             if (recording || !snapshot.isLoading || !played || snapshot.isEnded || !shouldPlay) {
-                if (!snapshot.isLoading && snapshot.isPlaying) played = true
+                if (!snapshot.isLoading && snapshot.isPlaying && !played) {
+                    played = true
+                    IptvPlaybackSession.markActiveSourceHealthy()
+                }
                 stallStartMs = 0L
                 stuckStartMs = 0L
                 continue
@@ -350,6 +355,22 @@ private fun PlayerPlaybackSnapshot.bufferedAheadMs(): Long = (bufferedPositionMs
  */
 internal fun PlayerScreenRuntime.handleIptvPlaybackError(message: String, playbackFailedToast: String) {
     if (tryNextIptvFormat(message)) return
+    if (IptvPlaybackSession.hasPendingAlternateSources()) {
+        val failedUrl = activeSourceUrl
+        iptvLinkJob?.cancel()
+        iptvLinkJob = scope.launch {
+            val next = IptvPlaybackSession.nextAlternateSource(failedUrl)
+            if (next != null) {
+                playbackSourceFailureActive = false
+                iptvReconnectTimesMs.clear()
+                reopenIptvSource(next.url)
+            } else {
+                IptvPlaybackLog.w { "no alternate copy of this channel played: ${redactIptvCredentials(message)}" }
+                exitAfterPlaybackFailure(message, playbackFailedToast)
+            }
+        }
+        return
+    }
     IptvPlaybackLog.w { "no format of this channel played: ${redactIptvCredentials(message)}" }
     exitAfterPlaybackFailure(message, playbackFailedToast)
 }
@@ -371,7 +392,17 @@ internal fun PlayerScreenRuntime.tryNextIptvFormat(reason: String): Boolean {
 private fun PlayerScreenRuntime.tryAnotherIptvCopy(reason: String) {
     if (!IptvPlaybackSession.hasAlternates()) return
     iptvReconnectTimesMs.clear()
-    tryNextIptvFormat(reason)
+    if (tryNextIptvFormat(reason)) return
+    if (!IptvPlaybackSession.hasPendingAlternateSources()) return
+    val failedUrl = activeSourceUrl
+    iptvLinkJob?.cancel()
+    iptvLinkJob = scope.launch {
+        val next = IptvPlaybackSession.nextAlternateSource(failedUrl)
+        if (next != null) {
+            playbackSourceFailureActive = false
+            reopenIptvSource(next.url)
+        }
+    }
 }
 
 private fun failedFormat(url: String): String =
@@ -465,39 +496,81 @@ private fun PlayerScreenRuntime.playFromIptvPanel(uid: Int) {
  * every feed it found): the add-on's own name for each, the playing one marked. Empty when there is nothing to choose.
  */
 internal fun iptvStreamSourceItems(active: IptvPlaybackSession.Active?): List<PlayerControlSourceItem> {
+    if (active == null || !IptvPlaybackSession.hasSourceChoices(active)) return emptyList()
     val choices = IptvPlaybackSession.streamChoices(active)
-    if (active == null || choices.isEmpty()) return emptyList()
-    return choices.mapIndexed { index, stream ->
-        PlayerControlSourceItem(
-            index = index,
-            label = stream.label.ifBlank { "Stream ${index + 1}" },
-            subtitle = stream.detail,
-            addonName = active.playlist.name,
-            isCurrent = index == active.index,
+    val others = IptvPlaybackSession.otherAlternateSources(active)
+    val items = ArrayList<PlayerControlSourceItem>()
+    if (choices.isNotEmpty()) {
+        choices.forEachIndexed { index, stream ->
+            items += PlayerControlSourceItem(
+                index = index,
+                label = stream.label.ifBlank { "Stream ${index + 1}" },
+                subtitle = stream.detail,
+                addonName = active.activeSource.playlist.name,
+                isCurrent = index == active.index,
+            )
+        }
+    } else {
+        val current = active.current
+        items += PlayerControlSourceItem(
+            index = 0,
+            label = current.label.ifBlank { active.activeSource.channel.name.ifBlank { active.channel.name } },
+            subtitle = current.detail.ifBlank { IptvChannelMerge.qualityLabel(active.activeSource.channel.name).orEmpty() },
+            addonName = active.activeSource.playlist.name,
+            isCurrent = true,
         )
     }
+    val offset = items.size
+    others.forEachIndexed { altIndex, source ->
+        items += PlayerControlSourceItem(
+            index = offset + altIndex,
+            label = source.channel.name.ifBlank { active.channel.name },
+            subtitle = IptvChannelMerge.qualityLabel(source.channel.name).orEmpty(),
+            addonName = source.playlist.name,
+            isCurrent = false,
+        )
+    }
+    return items
 }
 
-/** Plays the [index]th of the channel's streams, picked in the Sources panel. */
+/** Plays the [index]th of the channel's streams or alternate copies, picked in the Sources panel. */
 private fun PlayerScreenRuntime.playIptvStream(index: Int) {
     val active = IptvPlaybackSession.active.value ?: return
-    if (index == active.index) return
-    val stream = IptvPlaybackSession.selectCandidate(index) ?: return
-    IptvPlaybackLog.i { "stream ${index + 1} of ${IptvPlaybackSession.streamChoices().size} picked for '${active.channel.name}'" }
-    iptvReconnectTimesMs.clear()
-    playbackSourceFailureActive = false
-    reopenIptvSource(stream.url)
+    val choices = IptvPlaybackSession.streamChoices(active)
+    val activeStreamCount = if (choices.isNotEmpty()) choices.size else 1
+    if (index < activeStreamCount) {
+        if (index == active.index) return
+        val stream = IptvPlaybackSession.selectCandidate(index) ?: return
+        IptvPlaybackLog.i { "stream ${index + 1} of ${choices.size} picked for '${active.channel.name}'" }
+        iptvReconnectTimesMs.clear()
+        playbackSourceFailureActive = false
+        reopenIptvSource(stream.url)
+        return
+    }
+    val altSource = IptvPlaybackSession.otherAlternateSources(active).getOrNull(index - activeStreamCount) ?: return
+    iptvLinkJob?.cancel()
+    iptvLinkJob = scope.launch {
+        val stream = IptvPlaybackSession.selectAlternateSource(altSource)
+        if (stream == null) {
+            IptvLinkFailure.show(altSource.channel)
+            return@launch
+        }
+        IptvPlaybackLog.i { "alternate source '${altSource.channel.name}' (${altSource.playlist.name}) picked for '${active.channel.name}'" }
+        iptvReconnectTimesMs.clear()
+        playbackSourceFailureActive = false
+        reopenIptvSource(stream.url)
+    }
 }
 
 /**
  * The Sources and Episodes actions mean nothing for a channel; they step channels instead. An add-on channel with
- * several streams is the exception: Sources opens the panel listing them.
+ * several streams or a channel with alternate copies is the exception: Sources opens the panel listing them.
  */
 internal fun PlayerScreenRuntime.handleIptvControlsAction(action: PlayerControlsAction): Boolean {
     if (!isIptvPlayback) return false
     when (action) {
         PlayerControlsAction.Sources ->
-            if (IptvPlaybackSession.streamChoices().isNotEmpty()) showSourcesPanel = true else switchIptvChannel(1)
+            if (IptvPlaybackSession.hasSourceChoices()) showSourcesPanel = true else switchIptvChannel(1)
         PlayerControlsAction.Episodes -> switchIptvChannel(-1)
         // Catch-up: a step past what mpv holds reopens the recording there instead of stopping at the cache's edge.
         PlayerControlsAction.SeekBack, PlayerControlsAction.KeyboardSeekBack -> return stepIptvRecording(-seekStepMs)
@@ -587,15 +660,36 @@ private fun PlayerScreenRuntime.zapTo(channel: IptvChannel) {
     saveIptvRecordingPosition()
     iptvLinkJob?.cancel()
     IptvPlaybackSession.setOpening(null)
-    if (IptvPlaybackSession.active.value?.channel?.uid == channel.uid) return
+    val current = IptvPlaybackSession.active.value ?: return
+    if (current.channel.uid == channel.uid) return
     IptvBrakeEngine.noteChange() // fork:live-tv-brakes
-    if (!IptvPlaybackSession.needsLink(channel)) {
+    val hasOtherPlaylists = IptvRepository.settings.value.playlists.size > 1
+    if (!IptvPlaybackSession.needsLink(channel) && !hasOtherPlaylists) {
         openIptvChannel(channel, IptvPlaybackSession.switchTo(channel))
         return
     }
     IptvPlaybackSession.setOpening(channel)
     iptvLinkJob = scope.launch {
-        val url = IptvPlaybackSession.switchTo(channel, IptvPlaybackSession.linkCandidates(channel))
+        val primaryContent = IptvRepository.contentState(current.playlist.id).value.content
+        val primaryRegion = primaryContent?.let { IptvRegions.categoryRegions(it)[channel.categoryId] }
+        val otherContents = if (hasOtherPlaylists) IptvRepository.loadedContentsExcluding(current.playlist.id) else emptyList()
+        val sources = IptvPlaybackSession.buildSourceQueue(
+            playlist = current.playlist,
+            channel = channel,
+            alternates = current.alternates,
+            otherContents = otherContents,
+            primaryRegion = primaryRegion,
+        )
+        val resolved = IptvPlaybackSession.resolveFirstPlayableSource(sources)
+        val url = resolved?.let {
+            IptvPlaybackSession.switchTo(
+                channel = channel,
+                link = it.candidates,
+                activeSource = it.source,
+                alternateSources = sources,
+                triedSourceKeys = it.triedKeys,
+            )
+        }
         if (url == null) {
             // No link (an add-on that answered with nothing playable): the playing channel stays, and the
             // opening marker goes, or channel up/down would keep stepping from the dead one.

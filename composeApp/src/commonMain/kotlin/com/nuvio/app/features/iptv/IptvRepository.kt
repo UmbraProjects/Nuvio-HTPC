@@ -249,6 +249,7 @@ object IptvRepository {
         lastFailureAt.clear()
         checkedThisLaunch.clear()
         IptvEpgRepository.clear()
+        IptvSourceCooldown.clear()
     }
 
     fun clearLocalState() {
@@ -792,6 +793,19 @@ object IptvRepository {
             val cached = shown(readCachedContent(playlist) ?: return null)
             state.update { it.copy(content = cached) }
             return cached
+        }
+    }
+
+    /**
+     * Loaded (or disk-cached) content of every playlist other than [playlistId], without triggering network downloads.
+     * Used to discover cross-playlist copies of a channel for on-demand failover and the player's Sources panel.
+     */
+    suspend fun loadedContentsExcluding(playlistId: String): List<IptvPlaylistContent> {
+        ensureLoaded()
+        val others = _settings.value.playlists.filter { it.id != playlistId }
+        if (others.isEmpty()) return emptyList()
+        return others.mapNotNull { other ->
+            contentStates[other.id]?.value?.content ?: contentForBackgroundUse(other.id)
         }
     }
 
