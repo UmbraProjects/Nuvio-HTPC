@@ -224,7 +224,9 @@ object StreamScorer {
         StreamScoreTrait.LANGUAGE_PREFERRED ->
             context.preferredLanguages.isNotEmpty() &&
                 traits.languages.any { language ->
-                    context.preferredLanguages.any { it.equals(language.code, ignoreCase = true) }
+                    context.preferredLanguages.any { preferred ->
+                        matchesPreferredLanguage(preferred, language)
+                    }
                 }
 
         StreamScoreTrait.DEBRID_CACHED -> traits.isDebridCached
@@ -288,6 +290,24 @@ object StreamScorer {
     /** True only when both axes resolve — the "award nothing unless both are declared" rule. */
     private fun StreamTraits.matches(res: ResTier, src: SrcTier): Boolean =
         resTier(resolution) == res && srcTier(quality) == src
+
+    /**
+     * Settings can hold a regional BCP-47 tag ("pt-BR", "es-419", "zh-Hans"), while detected
+     * stream languages are primary codes ("pt", "es", "la", "zh"). Mirror [StreamListSort]'s
+     * primary-subtag and es-419 -> Latino matching so regional preferences score consistently.
+     */
+    private fun matchesPreferredLanguage(
+        preferred: String,
+        language: com.nuvio.app.features.debrid.DebridStreamLanguage,
+    ): Boolean {
+        val code = preferred.trim().lowercase().replace('_', '-')
+        if (code.isEmpty()) return false
+        val primary = code.substringBefore('-')
+        val langCode = language.code.lowercase()
+        return code == langCode ||
+            primary == langCode ||
+            (code == "es-419" && language == com.nuvio.app.features.debrid.DebridStreamLanguage.LA)
+    }
 
     private val JUNK_QUALITIES = setOf(
         DebridStreamQuality.CAM,

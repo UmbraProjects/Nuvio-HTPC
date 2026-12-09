@@ -1,8 +1,13 @@
 package com.nuvio.app.features.streams
 
+import com.nuvio.app.features.debrid.DebridStreamAudioChannel
 import com.nuvio.app.features.debrid.DebridStreamLanguage
+import com.nuvio.app.features.debrid.DebridStreamResolution
+import com.nuvio.app.features.debrid.DebridStreamVisualTag
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 /** Language words in release names, without reading the title's own words as a language. */
 class StreamLanguageTraitTest {
@@ -46,5 +51,50 @@ class StreamLanguageTraitTest {
             listOf(DebridStreamLanguage.FR),
             languagesOf("French.2020.FRENCH.1080p.WEB-DL.x264-GRP.mkv", title = "French"),
         )
+    }
+
+    @Test
+    fun flagEmojisAccentedWordsAndRegionalTagsAreRecognised() {
+        assertEquals(listOf(DebridStreamLanguage.PT), languagesOf("Sample.Show.1080p.🇧🇷.Dublado.mp4"))
+        assertEquals(listOf(DebridStreamLanguage.PT), languagesOf("Movie.2024.1080p.PT-BR.WEB-DL.mkv"))
+        assertEquals(listOf(DebridStreamLanguage.PT), languagesOf("Movie.2024.Português.1080p.mkv"))
+        assertEquals(listOf(DebridStreamLanguage.EN), languagesOf("Movie.2024.🇺🇸.Legendado.mp4"))
+        assertEquals(listOf(DebridStreamLanguage.ES), languagesOf("Pelicula.2024.Español.1080p.mkv"))
+        assertEquals(listOf(DebridStreamLanguage.LA), languagesOf("Pelicula.2024.🇲🇽.1080p.mkv"))
+        assertEquals(listOf(DebridStreamLanguage.FR), languagesOf("Film.2024.Français.1080p.mkv"))
+        assertEquals(
+            listOf(DebridStreamLanguage.PT, DebridStreamLanguage.MULTI),
+            languagesOf("Movie.2024.Dual.Áudio.PTBR.1080p.mkv"),
+        )
+    }
+
+    @Test
+    fun fullHdTenBitAudioChannelsAndMultilingualEpisodeTraitsAreDetected() {
+        val fullHdTraits = StreamTraitDetector.detect(
+            StreamItem(
+                name = "Addon Full HD",
+                title = "Sample Movie Versão Estendida 10-bit 8ch",
+                url = "http://example.invalid/fullhd.mkv",
+                addonName = "Addon",
+                addonId = "addon",
+            ),
+        )
+        assertEquals(DebridStreamResolution.P1080, fullHdTraits.resolution)
+        assertTrue(DebridStreamVisualTag.TEN_BIT in fullHdTraits.visualTags)
+        assertTrue(DebridStreamAudioChannel.CH_7_1 in fullHdTraits.audioChannels)
+        assertTrue(fullHdTraits.isSpecialEdition)
+
+        val animeStereoTraits = StreamTraitDetector.detect(
+            StreamItem(
+                name = "Addon 1080p",
+                title = "Sample Show\nT01-E04\nHi10P Stereo 2ch",
+                url = "http://example.invalid/anime-ep.mkv",
+                addonName = "Addon",
+                addonId = "addon",
+            ),
+        )
+        assertTrue(DebridStreamVisualTag.TEN_BIT in animeStereoTraits.visualTags)
+        assertTrue(DebridStreamAudioChannel.CH_2_0 in animeStereoTraits.audioChannels)
+        assertFalse(animeStereoTraits.isSeasonPack)
     }
 }
