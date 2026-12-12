@@ -45,4 +45,12 @@ class PlaybackUserAgentFallbackTest {
         assertNull(PlaybackUserAgentFallback.retryHeaders("https://other.example/a.mkv", own, own))
         assertNull(PlaybackUserAgentFallback.retryHeaders("http://127.0.0.1:8080/a.mkv", emptyMap(), emptyMap()))
     }
+
+    @Test
+    fun `urls without a parseable host return headers unchanged without throwing`() {
+        val headers = mapOf("Referer" to "https://site.example/")
+        assertEquals(headers, PlaybackUserAgentFallback.headersFor("https://cdn.example/video with space.mp4", headers))
+        assertEquals(headers, PlaybackUserAgentFallback.headersFor("file:///C:/videos/movie.mkv", headers))
+        assertEquals(headers, PlaybackUserAgentFallback.headersFor("", headers))
+    }
 }
