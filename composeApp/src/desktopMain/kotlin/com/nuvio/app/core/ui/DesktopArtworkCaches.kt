@@ -40,6 +40,12 @@ internal class DesktopArtworkMemoryCache(
             synchronized(largeKeys) { largeKeys.remove(key) }
             return null
         }
+        if (ManagedBitmapPool.isImageClosed(value.image)) {
+            synchronized(largeKeys) { largeKeys.remove(key) }
+            delegate.remove(key)
+            return null
+        }
+        ManagedBitmapPool.touchImage(value.image)
         synchronized(largeKeys) {
             if (largeKeys.remove(key)) largeKeys.add(key)
         }
@@ -58,6 +64,7 @@ internal class DesktopArtworkMemoryCache(
 
     override fun set(key: MemoryCache.Key, value: MemoryCache.Value) {
         if (value.image is SkiaAnimatedImage) return
+        if (ManagedBitmapPool.isImageClosed(value.image)) return
         val diskCacheKey = value.extras[CoilDiskCacheKeyExtra] as? String
         val freshness = diskCacheKey?.let(ImageFreshnessRegistry::get)
         delegate[key] = if (freshness == null) {

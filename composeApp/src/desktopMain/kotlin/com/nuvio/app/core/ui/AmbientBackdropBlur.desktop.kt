@@ -54,27 +54,35 @@ private class AmbientBlurTransformation(private val radiusPx: Float) : Transform
  */
 internal fun blurAmbientBitmap(input: Bitmap, radiusPx: Float): Bitmap {
     if (radiusPx <= 0f || input.width <= 0 || input.height <= 0) return input
-    // Compose's own radius-to-sigma conversion, so swapping `Modifier.blur` for this does not
-    // change how strong the blur looks.
-    val sigma = 0.57735f * radiusPx + 0.5f
-    val surface = Surface.makeRasterN32Premul(input.width, input.height)
-    try {
+    val inputManaged = ManagedBitmapPool.isManaged(input)
+    return ManagedBitmapPool.withPin(input) { pinnedInput ->
+        // Compose's own radius-to-sigma conversion, so swapping `Modifier.blur` for this does not
+        // change how strong the blur looks.
+        val sigma = 0.57735f * radiusPx + 0.5f
+        val surface = Surface.makeRasterN32Premul(pinnedInput.width, pinnedInput.height)
+        val filter = ImageFilter.makeBlur(sigma, sigma, FilterTileMode.CLAMP)
         val paint = Paint().apply {
             // Clamp rather than decay to transparent at the edges: the result is stretched to fill
             // the window, so a softened border would show as a dark frame around it.
-            imageFilter = ImageFilter.makeBlur(sigma, sigma, FilterTileMode.CLAMP)
+            imageFilter = filter
         }
-        Image.makeFromBitmap(input).use { image ->
-            surface.canvas.drawImage(image, 0f, 0f, paint)
+        try {
+            Image.makeFromBitmap(pinnedInput).use { image ->
+                surface.canvas.drawImage(image, 0f, 0f, paint)
+            }
+            val output = Bitmap().apply { allocPixels(pinnedInput.imageInfo) }
+            if (surface.readPixels(output, 0, 0)) {
+                output.setImmutable()
+                if (inputManaged) ManagedBitmapPool.register(output)
+                output
+            } else {
+                output.close()
+                pinnedInput
+            }
+        } finally {
+            paint.close()
+            filter.close()
+            surface.close()
         }
-        val output = Bitmap().apply { allocPixels(input.imageInfo) }
-        return if (surface.readPixels(output, 0, 0)) {
-            output.setImmutable()
-            output
-        } else {
-            input
-        }
-    } finally {
-        surface.close()
-    }
+    } ?: input
 }

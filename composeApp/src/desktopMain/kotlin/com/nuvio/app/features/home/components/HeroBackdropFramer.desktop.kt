@@ -138,10 +138,12 @@ internal actual object HeroBackdropFramer {
         return result
     }
 
-    private fun readRgba(bitmap: org.jetbrains.skia.Bitmap): ByteArray? {
-        val info = ImageInfo(bitmap.width, bitmap.height, ColorType.RGBA_8888, ColorAlphaType.UNPREMUL)
-        return bitmap.readPixels(info, bitmap.width * 4, 0, 0)
-    }
+    private fun readRgba(bitmap: org.jetbrains.skia.Bitmap): ByteArray? =
+        com.nuvio.app.core.ui.ManagedBitmapPool.withPin(bitmap) { pinned ->
+            if (pinned.width <= 0 || pinned.height <= 0) return@withPin null
+            val info = ImageInfo(pinned.width, pinned.height, ColorType.RGBA_8888, ColorAlphaType.UNPREMUL)
+            pinned.readPixels(info, pinned.width * 4, 0, 0)
+        }
 
     private const val MemoryEntries = 512
     private const val BackgroundYieldPollMs = 20L

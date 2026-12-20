@@ -43,9 +43,13 @@ internal fun buildArtworkDiskCache(): DiskCache {
 
 internal actual fun ImageLoader.Builder.configurePlatformImageLoader(): ImageLoader.Builder =
     memoryCache {
-        MemoryCache.Builder()
-            .maxSizeBytes(memoryCacheBudgetBytes())
-            .build()
+        StrongLruMemoryCache(
+            initialMaxSize = memoryCacheBudgetBytes(),
+            onStored = { ManagedBitmapPool.retainImage(it.image) },
+            onEvicted = { ManagedBitmapPool.releaseImage(it.image) },
+            onAccessed = { ManagedBitmapPool.touchImage(it.image) },
+            isValueInvalid = { ManagedBitmapPool.isImageClosed(it.image) },
+        )
             .let(::DesktopArtworkMemoryCache)
             .also(DesktopArtworkCaches::register)
             .also { HeroArtworkMemory.cache = it }

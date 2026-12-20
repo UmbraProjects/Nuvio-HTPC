@@ -172,7 +172,12 @@ class SvgEmbeddedImageDecoder(
             .size(Size.ORIGINAL)
             .build()
         val result = imageLoader.execute(request) as? SuccessResult ?: return@runCatching null
-        Image.makeFromBitmap(result.image.toBitmap())
+        val bitmapImage = result.image as? coil3.BitmapImage
+        if (bitmapImage != null) {
+            ManagedBitmapPool.withPin(bitmapImage.bitmap) { Image.makeFromBitmap(it) }
+        } else {
+            Image.makeFromBitmap(result.image.toBitmap())
+        }
     }.getOrNull()
 
     class Factory : Decoder.Factory {

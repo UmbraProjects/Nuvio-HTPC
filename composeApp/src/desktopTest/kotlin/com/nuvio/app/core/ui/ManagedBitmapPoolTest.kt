@@ -1,0 +1,246 @@
+package com.nuvio.app.core.ui
+
+import coil3.asImage
+import coil3.memory.MemoryCache
+import org.jetbrains.skia.Bitmap
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ManagedBitmapPoolTest {
+
+    private var nowMs = 1_000L
+    private val reclaimedLog = mutableListOf<Long>()
+    private val closedBitmaps = mutableListOf<Bitmap>()
+
+    @BeforeTest
+    fun setUp() {
+        nowMs = 1_000L
+        reclaimedLog.clear()
+        closedBitmaps.clear()
+        IdleHeapCollector.resetArtworkDecoded()
+        ManagedBitmapPool.resetForTests(
+            clock = { nowMs * 1_000_000L },
+            graceMs = 1_000L,
+            closer = { bitmap ->
+                closedBitmaps += bitmap
+                if (!bitmap.isClosed) bitmap.close()
+            },
+            onReclaimed = { bytes ->
+                reclaimedLog += bytes
+                IdleHeapCollector.noteArtworkFreed(bytes)
+            },
+        )
+    }
+
+    @AfterTest
+    fun tearDown() {
+        ManagedBitmapPool.resetForTests()
+        IdleHeapCollector.resetArtworkDecoded()
+    }
+
+    private fun newBitmap(width: Int = 16, height: Int = 16): Bitmap =
+        Bitmap().apply {
+            allocN32Pixels(width, height)
+            setImmutable()
+        }
+
+    private fun newCache(maxBytes: Long): DesktopArtworkMemoryCache =
+        DesktopArtworkMemoryCache(
+            StrongLruMemoryCache(
+                initialMaxSize = maxBytes,
+                onStored = { ManagedBitmapPool.retainImage(it.image) },
+                onEvicted = { ManagedBitmapPool.releaseImage(it.image) },
+                onAccessed = { ManagedBitmapPool.touchImage(it.image) },
+                isValueInvalid = { ManagedBitmapPool.isImageClosed(it.image) },
+            ),
+            maxLargeEntries = { 2 },
+        )
+
+    @Test
+    fun `evicted bitmap stays open during grace period and closes once grace elapses`() {
+        val bytes = 64L * 64L * 4L // 16 KB
+        val cache = newCache(bytes)
+        val first = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val second = newBitmap(64, 64).also(ManagedBitmapPool::register)
+
+        cache[MemoryCache.Key("first")] = MemoryCache.Value(first.asImage())
+        assertFalse(first.isClosed)
+
+        // Inserting second overflows maxSize and evicts first.
+        cache[MemoryCache.Key("second")] = MemoryCache.Value(second.asImage())
+        assertNull(cache[MemoryCache.Key("first")])
+        assertFalse(first.isClosed, "must not close immediately on eviction")
+
+        nowMs += 999L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(first.isClosed, "still within grace period")
+
+        nowMs += 1L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(first.isClosed, "evicted bitmap must close once grace elapses")
+        assertFalse(second.isClosed, "cached bitmap must remain open")
+        assertEquals(listOf(bytes), reclaimedLog)
+    }
+
+    @Test
+    fun `pinned bitmap survives eviction until painter releases it`() {
+        val bytes = 64L * 64L * 4L
+        val cache = newCache(bytes)
+        val first = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val second = newBitmap(64, 64).also(ManagedBitmapPool::register)
+
+        cache[MemoryCache.Key("first")] = MemoryCache.Value(first.asImage())
+        assertTrue(ManagedBitmapPool.retain(first), "painter acquires pin")
+
+        // Evict from cache while painter still holds a pin.
+        cache[MemoryCache.Key("second")] = MemoryCache.Value(second.asImage())
+        nowMs += 5_000L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(first.isClosed, "pinned bitmap must never close while drawn")
+
+        // Painter leaves composition.
+        ManagedBitmapPool.release(first)
+        nowMs += 500L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(first.isClosed)
+
+        nowMs += 500L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(first.isClosed)
+    }
+
+    @Test
+    fun `re-pinning during grace period cancels pending close`() {
+        val bitmap = newBitmap(32, 32).also(ManagedBitmapPool::register)
+
+        nowMs += 800L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertTrue(ManagedBitmapPool.retain(bitmap), "re-pinned before grace expired")
+
+        nowMs += 5_000L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(bitmap.isClosed)
+
+        ManagedBitmapPool.release(bitmap)
+        nowMs += 1_000L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(bitmap.isClosed)
+    }
+
+    @Test
+    fun `withPin prevents concurrent close and returns null once closed`() {
+        val bitmap = newBitmap(16, 16).also(ManagedBitmapPool::register)
+
+        val result = ManagedBitmapPool.withPin(bitmap) { pinned ->
+            nowMs += 10_000L
+            assertEquals(0, ManagedBitmapPool.sweep(), "cannot close while pinned inside withPin")
+            assertFalse(pinned.isClosed)
+            42
+        }
+        assertEquals(42, result)
+
+        nowMs += 1_000L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(bitmap.isClosed)
+        assertNull(ManagedBitmapPool.withPin(bitmap) { 99 }, "closed bitmap cannot be re-pinned")
+    }
+
+    @Test
+    fun `double release cannot underflow or prematurely close a still-pinned bitmap`() {
+        val bitmap = newBitmap(16, 16).also(ManagedBitmapPool::register)
+        assertTrue(ManagedBitmapPool.retain(bitmap))
+        ManagedBitmapPool.release(bitmap)
+        ManagedBitmapPool.release(bitmap) // spurious extra release
+
+        assertTrue(ManagedBitmapPool.retain(bitmap))
+        nowMs += 5_000L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(bitmap.isClosed)
+
+        ManagedBitmapPool.release(bitmap)
+        nowMs += 1_000L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(bitmap.isClosed)
+    }
+
+    @Test
+    fun `same bitmap stored under two keys stays alive until both keys are evicted`() {
+        val bytes = 64L * 64L * 4L
+        val cache = newCache(bytes * 4)
+        val shared = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val image = shared.asImage()
+
+        cache[MemoryCache.Key("k1")] = MemoryCache.Value(image)
+        cache[MemoryCache.Key("k2")] = MemoryCache.Value(image)
+
+        assertTrue(cache.remove(MemoryCache.Key("k1")))
+        nowMs += 5_000L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(shared.isClosed, "still referenced by k2")
+
+        assertTrue(cache.remove(MemoryCache.Key("k2")))
+        nowMs += 1_000L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(shared.isClosed)
+    }
+
+    @Test
+    fun `shrinking maxSize during playback deterministically closes evicted bitmaps`() {
+        val entryBytes = 64L * 64L * 4L
+        val cache = newCache(entryBytes * 3)
+        val b1 = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val b2 = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val b3 = newBitmap(64, 64).also(ManagedBitmapPool::register)
+
+        cache[MemoryCache.Key("1")] = MemoryCache.Value(b1.asImage())
+        cache[MemoryCache.Key("2")] = MemoryCache.Value(b2.asImage())
+        cache[MemoryCache.Key("3")] = MemoryCache.Value(b3.asImage())
+
+        // Simulate playback budget reduction to 1 entry.
+        cache.maxSize = entryBytes
+        assertNull(cache[MemoryCache.Key("1")])
+        assertNull(cache[MemoryCache.Key("2")])
+        assertNotNull(cache[MemoryCache.Key("3")])
+
+        nowMs += 1_000L
+        assertEquals(2, ManagedBitmapPool.sweep())
+        assertTrue(b1.isClosed)
+        assertTrue(b2.isClosed)
+        assertFalse(b3.isClosed)
+    }
+
+    @Test
+    fun `unmanaged bitmaps are unaffected by pool operations`() {
+        val unmanaged = newBitmap(16, 16)
+        assertFalse(ManagedBitmapPool.isManaged(unmanaged))
+        assertTrue(ManagedBitmapPool.retain(unmanaged))
+        ManagedBitmapPool.release(unmanaged)
+        nowMs += 10_000L
+        assertEquals(0, ManagedBitmapPool.sweep())
+        assertFalse(unmanaged.isClosed)
+        unmanaged.close()
+    }
+
+    @Test
+    fun `reclaiming bitmaps reduces IdleHeapCollector unfinalized artwork backlog`() {
+        val bytes = 256L * 256L * 4L
+        IdleHeapCollector.noteArtworkDecoded(bytes * 2)
+        assertEquals(bytes * 2, IdleHeapCollector.artworkDecodedPendingBytes())
+
+        val bitmap = newBitmap(256, 256).also(ManagedBitmapPool::register)
+        nowMs += 1_000L
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(bitmap.isClosed)
+        assertEquals(bytes, IdleHeapCollector.artworkDecodedPendingBytes())
+
+        // Clamps cleanly at zero if freed exceeds decoded counter.
+        IdleHeapCollector.noteArtworkFreed(bytes * 10)
+        assertEquals(0L, IdleHeapCollector.artworkDecodedPendingBytes())
+    }
+}

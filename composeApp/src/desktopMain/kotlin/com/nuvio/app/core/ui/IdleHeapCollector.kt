@@ -373,6 +373,17 @@ internal object IdleHeapCollector {
         if (bytes > 0L) artworkDecodedSinceFull.addAndGet(bytes)
     }
 
+    /**
+     * Called when [ManagedBitmapPool] closes a Skia bitmap deterministically, so pixels that are
+     * already freed no longer count toward an idle full-GC trigger.
+     */
+    fun noteArtworkFreed(bytes: Long) {
+        if (bytes <= 0L) return
+        artworkDecodedSinceFull.updateAndGet { current -> (current - bytes).coerceAtLeast(0L) }
+    }
+
+    internal fun artworkDecodedPendingBytes(): Long = artworkDecodedSinceFull.get()
+
     internal fun resetArtworkDecoded() {
         artworkDecodedSinceFull.set(0L)
     }

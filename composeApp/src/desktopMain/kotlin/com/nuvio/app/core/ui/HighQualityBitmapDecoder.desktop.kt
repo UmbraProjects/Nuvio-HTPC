@@ -81,6 +81,9 @@ internal class HighQualityBitmapDecoder(
                 encoded.reduceHighQuality(targetWidth, targetHeight)
             }
             bitmap.setImmutable()
+            if (options.extras[ManagedBitmapExtra] == true) {
+                ManagedBitmapPool.register(bitmap)
+            }
             DesktopArtworkTelemetry.recordDecode(
                 sourceWidth = encoded.width,
                 sourceHeight = encoded.height,
