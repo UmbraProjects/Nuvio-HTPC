@@ -84,6 +84,24 @@ internal object DesktopStorage {
     fun prewarmStoresAsync() {
         if (!prewarmStarted.compareAndSet(false, true)) return
         Thread({
+            // Before the stores load: a data folder set read-only in Explorer marks every file in it
+            // read-only, and then no save lands. Only the files we write: the top of the data
+            // folder and the account folders. Not image_cache and the like (~190k files on one PC).
+            runCatching {
+                val startedAt = System.nanoTime()
+                val cleared = ReadOnlyFiles.sweep(
+                    dirs = listOf(rootDir),
+                    trees = rootDir.resolve("accounts").let { accounts ->
+                        if (accountDir.startsWith(accounts)) listOf(accounts) else listOf(accounts, accountDir)
+                    },
+                )
+                if (cleared > 0) {
+                    log.w {
+                        "cleared read-only on $cleared data file(s) in " +
+                            "${(System.nanoTime() - startedAt) / 1_000_000}ms"
+                    }
+                }
+            }
             val files = runCatching {
                 listOf(accountDir, rootDir).distinct().flatMap { dir ->
                     Files.list(dir).use { entries ->
@@ -743,7 +761,7 @@ internal object DesktopStorage {
                 consecutiveFailures = 0
                 lastAccessMs = 0L
             }
-            listOf(file, backupFile, tempFile).forEach { path -> runCatching { Files.deleteIfExists(path) } }
+            listOf(file, backupFile, tempFile).forEach { path -> runCatching { ReadOnlyFiles.deleteIfExists(path) } }
         }
 
         internal fun evictIfIdleAndClean(nowMs: Long, idleMs: Long, minChars: Long): Long = synchronized(lock) {
@@ -958,12 +976,16 @@ internal object DesktopStorage {
                 // fork:hardening - force the bytes to disk before the swap. Without it a power cut (an
                 // HTPC is often switched off at the wall) can land the rename but not the data, leaving
                 // a zero-length file that reads back as a valid, empty store.
-                java.nio.channels.FileChannel.open(
-                    tmp,
-                    java.nio.file.StandardOpenOption.CREATE,
-                    java.nio.file.StandardOpenOption.WRITE,
-                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-                ).use { channel ->
+                // A file with the read-only attribute (a data folder set read-only in Explorer)
+                // refuses both the open and the swap: clear it and try once more.
+                ReadOnlyFiles.retryClearing(tmp) {
+                    java.nio.channels.FileChannel.open(
+                        tmp,
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.WRITE,
+                        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    )
+                }.use { channel ->
                     val output = java.nio.channels.Channels.newOutputStream(channel)
                     snapshot.store(output, "Nuvio desktop preferences")
                     output.flush()
@@ -975,14 +997,16 @@ internal object DesktopStorage {
                     Files.deleteIfExists(backupFile)
                     if (Files.exists(file)) Files.createLink(backupFile, file)
                 }
-                runCatching {
-                    Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE)
-                }.recoverCatching {
-                    // Rare: some filesystems reject ATOMIC_MOVE onto an existing target. A plain
-                    // replace still swaps in a fully-written temp file, so the destination is never
-                    // left half-written the way the old truncate-in-place write could.
-                    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
-                }.getOrThrow()
+                ReadOnlyFiles.retryClearing(file) {
+                    runCatching {
+                        Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE)
+                    }.recoverCatching {
+                        // Rare: some filesystems reject ATOMIC_MOVE onto an existing target. A plain
+                        // replace still swaps in a fully-written temp file, so the destination is never
+                        // left half-written the way the old truncate-in-place write could.
+                        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+                    }.getOrThrow()
+                }
             } catch (error: Throwable) {
                 runCatching { Files.deleteIfExists(tmp) }
                 throw error

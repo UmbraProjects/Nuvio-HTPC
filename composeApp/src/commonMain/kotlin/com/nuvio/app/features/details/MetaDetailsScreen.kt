@@ -1443,11 +1443,8 @@ fun MetaDetailsScreen(
                     ?.takeIf { meta.type == "series" || hasEpisodes }
                     ?.let { playRandomEpisode ->
                         randomClick@{
-                            val airedEpisodes = meta.sortedPlayableEpisodes()
-                                .filter { video ->
-                                    video.effectiveEpisodeNumber()?.let { it > 0 } == true &&
-                                        PlayerNextEpisodeRules.hasEpisodeAired(video.released)
-                                }
+                            val airedEpisodes = PlayerNextEpisodeRules.filterAiredEpisodes(meta.sortedPlayableEpisodes())
+                                .filter { video -> video.effectiveEpisodeNumber()?.let { it > 0 } == true }
                             val randomEpisode = airedEpisodes
                                 .filter { video -> video.effectiveSeasonNumber()?.let { it > 0 } == true }
                                 .ifEmpty { airedEpisodes }
