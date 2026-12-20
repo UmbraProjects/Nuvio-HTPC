@@ -65,6 +65,11 @@ internal class CoalescingCachePersister(
     private var scheduled: Job? = null
     private var dirty = false
 
+    /** True from [schedule] until any queued write finishes; used to avoid evicting unwritten state. */
+    @Volatile
+    var hasPendingWrite: Boolean = false
+        private set
+
     /**
      * Records that the cache changed and makes sure a write is coming.
      *
@@ -73,6 +78,7 @@ internal class CoalescingCachePersister(
      * point at which the cache is known to be dirty.
      */
     fun schedule() {
+        hasPendingWrite = true
         scope.launch {
             if (!registered) {
                 registryMutex.withLock {
@@ -84,6 +90,7 @@ internal class CoalescingCachePersister(
             }
             stateMutex.withLock {
                 dirty = true
+                hasPendingWrite = true
                 if (scheduled != null) return@withLock
                 scheduled = scope.launch {
                     delay(writeDelayMs)
@@ -107,6 +114,16 @@ internal class CoalescingCachePersister(
         writeIfDirty()
     }
 
+    /**
+     * Triggers a non-blocking flush on the persister's IO scope when unwritten changes exist.
+     * Used by idle cache eviction so a long coalescing window (e.g. 5 min) does not keep a large
+     * idle map pinned in memory once activity has stopped.
+     */
+    fun flushAsync() {
+        if (!hasPendingWrite) return
+        scope.launch { flush() }
+    }
+
     private suspend fun writeIfDirty() {
         val shouldWrite = stateMutex.withLock {
             scheduled = null
@@ -116,7 +133,10 @@ internal class CoalescingCachePersister(
             dirty = false
             wasDirty
         }
-        if (!shouldWrite) return
+        if (!shouldWrite) {
+            stateMutex.withLock { hasPendingWrite = dirty || scheduled != null }
+            return
+        }
         runCatching { persist() }
             .onFailure { error ->
                 // Put the flag back, so a transient failure retries on the next change instead of
@@ -124,6 +144,7 @@ internal class CoalescingCachePersister(
                 stateMutex.withLock { dirty = true }
                 log.w { "$tag: deferred cache write failed: ${error.message}" }
             }
+        stateMutex.withLock { hasPendingWrite = dirty || scheduled != null }
     }
 
     @Volatile private var registered = false

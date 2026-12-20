@@ -101,7 +101,7 @@ object MetaDetailsRepository {
         java.util.Collections.synchronizedMap(
             object : LinkedHashMap<String, CachedMetaEntry>() {
                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedMetaEntry>): Boolean =
-                    size > 300
+                    size > 96
             },
         )
     private val previewSeedsByRequestKey: MutableMap<String, MetaPreview> =
@@ -883,7 +883,13 @@ object MetaDetailsRepository {
     /** Addon meta URLs that answered 404 this session; see [tryFetchMeta]. */
     private val metaNotFoundUrls = mutableSetOf<String>()
     private val metaNotFoundMutex = Mutex()
-    private val lightweightMetaCache = java.util.concurrent.ConcurrentHashMap<String, MetaDetails>()
+    private val lightweightMetaCache: MutableMap<String, MetaDetails> =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, MetaDetails>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MetaDetails>): Boolean =
+                    size > LIGHTWEIGHT_META_CACHE_LIMIT
+            },
+        )
 
     // Guards lightweightMetaCache and inFlightLightweightMeta. Unlike cachedMetaByRequestKey,
     // this path is reached from arbitrary dispatchers (hero enrichment, catalog rows, detail
@@ -1346,8 +1352,9 @@ object MetaDetailsRepository {
     private const val META_NOT_FOUND_CACHE_LIMIT = 5_000
     /** Long enough to span a launch's Continue Watching, schedule, card and Trakt passes (~1 min apart). */
     private const val RECENT_PARSE_TTL_MS = 3L * 60L * 1000L
-    /** Parsed records only, no decoration; a launch touches ~100 distinct meta URLs. */
-    private const val RECENT_PARSE_LIMIT = 160
+    /** Parsed records only, no decoration; bounded so browsing many series does not bloat Old Gen. */
+    private const val RECENT_PARSE_LIMIT = 48
+    private const val LIGHTWEIGHT_META_CACHE_LIMIT = 400
     private const val TMDB_ENRICH_TIMEOUT_MS = 5_000L
     /** The details warm-up's TVDB lookup; past this the seed keeps waiting for the final load. */
     private const val TVDB_WARM_TIMEOUT_MS = 5_000L

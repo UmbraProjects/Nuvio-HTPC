@@ -125,7 +125,22 @@ internal object DesktopStorage {
                     priority = Thread.MIN_PRIORITY
                 }
             }
-            names.forEach { name -> pool.execute { runCatching { store(name).contains("") } } }
+            names.forEach { name ->
+                pool.execute {
+                    runCatching {
+                        val file = storeFile(name)
+                        // Small settings stores load straight into memory; large stores (>= 64 KB)
+                        // are warmed into the OS page cache only so Defender's cold-open scan still
+                        // happens off the UI thread without retaining tens of MB of Properties in heap.
+                        val size = runCatching { Files.size(file) }.getOrDefault(0L)
+                        if (size >= PREWARM_HEAP_MAX_BYTES) {
+                            warmFileIntoOsCache(file)
+                        } else {
+                            store(name).contains("")
+                        }
+                    }
+                }
+            }
             pool.shutdown()
             pool.awaitTermination(1, TimeUnit.MINUTES)
             log.i { "store prewarm: ${names.size} stores in ${(System.nanoTime() - startedAt) / 1_000_000}ms" }
@@ -133,6 +148,17 @@ internal object DesktopStorage {
     }
 
     private const val PREWARM_THREADS = 4
+    private const val PREWARM_HEAP_MAX_BYTES = 64L * 1024L
+
+    internal fun warmFileIntoOsCache(file: Path) {
+        if (!Files.isRegularFile(file)) return
+        val buffer = ByteArray(32 * 1024)
+        Files.newInputStream(file).use { input ->
+            while (input.read(buffer) >= 0) {
+                // Intentionally discarded: primes the OS page cache and AV scan at 0 bytes of heap.
+            }
+        }
+    }
 
     /**
      * Big or non-Home stores prewarmed a few seconds after Home is up instead of during `0-500ms`:
@@ -174,10 +200,12 @@ internal object DesktopStorage {
                         priority = Thread.MIN_PRIORITY
                     }
                 }
-                names.forEach { name -> pool.execute { runCatching { store(name).contains("") } } }
+                names.forEach { name ->
+                    pool.execute { runCatching { warmFileIntoOsCache(storeFile(name)) } }
+                }
                 pool.shutdown()
                 pool.awaitTermination(2, TimeUnit.MINUTES)
-                log.i { "store prewarm after Home: ${names.size} stores in ${(System.nanoTime() - startedAt) / 1_000_000}ms" }
+                log.i { "store prewarm after Home (OS cache only): ${names.size} stores in ${(System.nanoTime() - startedAt) / 1_000_000}ms" }
             }, "nuvio-storage-prewarm-late-main").apply {
                 isDaemon = true
                 priority = Thread.MIN_PRIORITY
@@ -591,8 +619,8 @@ internal object DesktopStorage {
         return evictedChars
     }
 
-    private const val IDLE_STORE_EVICT_MS = 90_000L
-    private const val IDLE_STORE_MIN_CHARS = 128L * 1024L
+    private const val IDLE_STORE_EVICT_MS = 30_000L
+    private const val IDLE_STORE_MIN_CHARS = 32L * 1024L
 
     private data class ValueStamp(val length: Int, val hash: Long)
 

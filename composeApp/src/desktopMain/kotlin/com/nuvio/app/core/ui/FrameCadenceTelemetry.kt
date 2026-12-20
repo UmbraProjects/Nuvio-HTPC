@@ -27,6 +27,18 @@ private object FrameCadence {
     private var swings = 0
     private var worstSwingNanos = 0L
 
+    fun reset() {
+        lastFrameNanos = 0L
+        windowStartedNanos = 0L
+        frames = 0
+        totalGapNanos = 0L
+        maxGapNanos = 0L
+        longGaps = 0
+        previousGapNanos = 0L
+        swings = 0
+        worstSwingNanos = 0L
+    }
+
     fun onFrame(nowNanos: Long) {
         if (lastFrameNanos != 0L) {
             val gap = nowNanos - lastFrameNanos
@@ -82,8 +94,9 @@ internal fun FrameCadenceTelemetry() {
     // FrameClockProbes for why a permanent awaiter is suspected of keeping the app rendering.
     // Gated, not merely toggleable: an always-on frame-clock awaiter costs 25% of the GPU on an
     // idle window. See FrameClockProbes.
-    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled
+    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled && FrameClockProbes.windowFocused
     LaunchedEffect(enabled) {
+        FrameCadence.reset()
         if (!enabled) return@LaunchedEffect
         while (true) {
             withFrameNanos { FrameCadence.onFrame(it) }

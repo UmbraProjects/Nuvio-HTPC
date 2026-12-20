@@ -360,6 +360,7 @@ internal object IdleHeapCollector {
     internal const val DefaultArtworkCleanBytes = 64L * 1024 * 1024
     /** Heavy native Skia pixel backlog: reclaim on the fast idle rule instead of letting evicted C++ buffers pile up. */
     internal const val DefaultArtworkFastCleanBytes = 128L * 1024 * 1024
+    private const val EvictedStoreGcMinChars = 256L * 1024L
     private const val Mb = 1024L * 1024
 
     private val log = Logger.withTag("IdleHeapCollector")
@@ -367,6 +368,7 @@ internal object IdleHeapCollector {
     private var lastRunAtMs = 0L
     private var lastStoreEvictAtMs = 0L
     private val artworkDecodedSinceFull = AtomicLong(0L)
+    private val evictedIdleMemoryPending = AtomicBoolean(false)
 
     /** Called from the artwork decode path (any thread) to track unfinalized native Skia pixels. */
     fun noteArtworkDecoded(bytes: Long) {
@@ -386,6 +388,7 @@ internal object IdleHeapCollector {
 
     internal fun resetArtworkDecoded() {
         artworkDecodedSinceFull.set(0L)
+        evictedIdleMemoryPending.set(false)
     }
 
     fun start() {
@@ -403,6 +406,11 @@ internal object IdleHeapCollector {
                 val watcher = Class.forName("org.jetbrains.skiko.FrameWatcher")
                 val instance = watcher.getField("INSTANCE").get(null)
                 watcher.getMethod("setGcDelayMillis", Long::class.javaPrimitiveType).invoke(instance, Long.MAX_VALUE)
+                // Also raise the frame threshold to Int.MAX_VALUE: if FrameWatcher.start() already
+                // entered its initial 30 s delay before IdleHeapCollector.start() ran, the wake-up
+                // checks `frameCounter.get() > minFramesToRenderer` and would otherwise still fire
+                // one stop-the-world System.gc() at +30.2 s on every launch.
+                watcher.getMethod("setMinFramesToRenderer", Int::class.javaPrimitiveType).invoke(instance, Int.MAX_VALUE)
                 log.i { "skiko's periodic GC stopped; idle collection replaces it" }
             }.onFailure { error -> log.w(error) { "could not stop skiko's periodic GC" } }
         }
@@ -438,6 +446,17 @@ internal object IdleHeapCollector {
                 if (evictedChars > 0L) {
                     log.d { "evicted ${evictedChars / 1024}K chars from idle DesktopStorage stores" }
                 }
+                val evictedLight = com.nuvio.app.features.details.LightweightMetaDiskCache.evictIfIdle(now)
+                val evictedTmdb = com.nuvio.app.features.tmdb.TmdbCardDiskCache.evictIfIdle(now)
+                val evictedMdb = com.nuvio.app.features.mdblist.MdbListMetadataService.evictIfIdle(now)
+                if (evictedLight + evictedTmdb + evictedMdb > 0) {
+                    log.d {
+                        "evicted idle disk caches: lightweightMeta=$evictedLight tmdbCard=$evictedTmdb mdblist=$evictedMdb"
+                    }
+                }
+                if (evictedChars >= EvictedStoreGcMinChars || evictedLight + evictedTmdb + evictedMdb > 0) {
+                    evictedIdleMemoryPending.set(true)
+                }
             }
             if (!NativeImageSupport.inImage) return
             // Measure old-generation growth, not total heap (eden + survivor + old): Eden filling
@@ -445,6 +464,7 @@ internal object IdleHeapCollector {
             // 40-60 s even when old gen grew by 0-4 MB (2026-11-25 baseline capture).
             val grown = FullGcLog.oldGenGrowthBytes()
             val decodedArtwork = artworkDecodedSinceFull.get()
+            val hasEvictedIdleCaches = evictedIdleMemoryPending.get()
             val memoryUse = ImageCacheSettingsRepository.settings.value.memoryUse
             val collect = shouldCollect(
                 growthBytes = memoryUse.idleGrowthMb * Mb,
@@ -456,14 +476,15 @@ internal object IdleHeapCollector {
                 grownBytes = grown,
                 sinceLastFullMs = now - FullGcLog.lastFullAtMs,
                 decodedArtworkBytes = decodedArtwork,
+                hasEvictedIdleCaches = hasEvictedIdleCaches,
             )
             if (!collect) return
             lastRunAtMs = now
             val startedAt = System.nanoTime()
-            val reason = if (grown >= memoryUse.idleSlowGrowthMb * Mb) {
-                "idle, old +${grown / (1024 * 1024)}MB"
-            } else {
-                "idle, artwork ${decodedArtwork / (1024 * 1024)}MB decoded"
+            val reason = when {
+                grown >= memoryUse.idleSlowGrowthMb * Mb -> "idle, old +${grown / (1024 * 1024)}MB"
+                hasEvictedIdleCaches -> "idle, evicted caches"
+                else -> "idle, artwork ${decodedArtwork / (1024 * 1024)}MB decoded"
             }
             FullGcLog.explicit(reason) { System.gc() }
             log.d { "idle collection took ${(System.nanoTime() - startedAt) / 1_000_000}ms" }
@@ -482,6 +503,7 @@ internal object IdleHeapCollector {
         decodedArtworkBytes: Long = 0L,
         artworkCleanBytes: Long = DefaultArtworkCleanBytes,
         artworkFastCleanBytes: Long = DefaultArtworkFastCleanBytes,
+        hasEvictedIdleCaches: Boolean = false,
     ): Boolean {
         if (sinceInputMs < IdleInputMs || motionQuietMs < IdleInputMs || playbackActive) return false
         val heavyArtworkBacklog = decodedArtworkBytes >= artworkFastCleanBytes
@@ -492,6 +514,7 @@ internal object IdleHeapCollector {
             sinceLastFullMs >= MinIntervalMs &&
             (
                 grownBytes >= growthBytes ||
+                    hasEvictedIdleCaches ||
                     (sinceLastFullMs >= SlowIntervalMs && (grownBytes >= slowGrowthBytes || decodedArtworkBytes >= artworkCleanBytes))
                 )
     }

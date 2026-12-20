@@ -463,7 +463,7 @@ internal actual fun frameBudgetSetScrolling(owner: String, value: Boolean) =
 internal fun FrameBudgetTelemetry() {
     // Gated, not merely toggleable: an always-on frame-clock awaiter costs 25% of the GPU on an
     // idle window. See FrameClockProbes.
-    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled
+    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled && FrameClockProbes.windowFocused
     LaunchedEffect(enabled) {
         if (!enabled) return@LaunchedEffect
         while (true) {

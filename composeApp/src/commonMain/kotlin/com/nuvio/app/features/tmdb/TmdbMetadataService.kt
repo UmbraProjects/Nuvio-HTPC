@@ -63,7 +63,7 @@ object TmdbMetadataService {
     // fork:hardening - these four are written from Dispatchers.Default (several callers at once), so they are
     // synchronized bounded LRU maps; the season cache below keeps its mutex because its get-then-fetch-then-put
     // must not interleave.
-    private val enrichmentCache = boundedConcurrentLruMap<String, TmdbEnrichment>(200)
+    private val enrichmentCache = boundedConcurrentLruMap<String, TmdbEnrichment>(120)
     /**
      * Episode enrichment keyed **per season**, as `"<tmdbId>:<season>:<language>"`.
      *
@@ -75,7 +75,7 @@ object TmdbMetadataService {
     private val episodeCache = object : LinkedHashMap<String, Map<Pair<Int, Int>, TmdbEpisodeEnrichment>>(64, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, Map<Pair<Int, Int>, TmdbEpisodeEnrichment>>?,
-        ): Boolean = size > 250
+        ): Boolean = size > 80
     }
 
     /**
@@ -88,9 +88,9 @@ object TmdbMetadataService {
 
     private suspend fun episodeFetchLock(key: String): Mutex =
         episodeCacheMutex.withLock { episodeFetchLocks.getOrPut(key) { Mutex() } }
-    private val moreLikeThisCache = boundedConcurrentLruMap<String, List<MetaPreview>>(120)
-    private val collectionCache = boundedConcurrentLruMap<String, Pair<String?, List<MetaPreview>>>(80)
-    private val trailerCache = boundedConcurrentLruMap<String, List<MetaTrailer>>(200)
+    private val moreLikeThisCache = boundedConcurrentLruMap<String, List<MetaPreview>>(48)
+    private val collectionCache = boundedConcurrentLruMap<String, Pair<String?, List<MetaPreview>>>(32)
+    private val trailerCache = boundedConcurrentLruMap<String, List<MetaTrailer>>(80)
 
     /**
      * One lock per trailer lookup.
@@ -138,11 +138,11 @@ object TmdbMetadataService {
      * stand in for the hero summary or the details page, which keep [Full].
      */
     enum class EnrichmentDepth { Full, Card }
-    private val personCache = mutableMapOf<String, PersonDetail>()
-    private val entityBrowseCache = mutableMapOf<String, TmdbEntityBrowseData>()
-    private val entityHeaderCache = mutableMapOf<String, TmdbEntityHeader>()
-    private val entityRailCache = mutableMapOf<String, TmdbEntityRailPageResult>()
-    private val badgeRailCache = mutableMapOf<String, TmdbEntityRailPageResult>()
+    private val personCache = boundedConcurrentLruMap<String, PersonDetail>(64)
+    private val entityBrowseCache = boundedConcurrentLruMap<String, TmdbEntityBrowseData>(32)
+    private val entityHeaderCache = boundedConcurrentLruMap<String, TmdbEntityHeader>(64)
+    private val entityRailCache = boundedConcurrentLruMap<String, TmdbEntityRailPageResult>(64)
+    private val badgeRailCache = boundedConcurrentLruMap<String, TmdbEntityRailPageResult>(64)
     private val entityPosterIdSemaphore = Semaphore(4)
 
     suspend fun fetchPersonDetail(
@@ -1869,7 +1869,7 @@ object TmdbMetadataService {
         return items
     }
 
-    private val sameCastCache = mutableMapOf<String, List<MetaPreview>>()
+    private val sameCastCache = boundedConcurrentLruMap<String, List<MetaPreview>>(64)
     private val sameCastMutex = Mutex()
 
     /**
@@ -2018,8 +2018,8 @@ object TmdbMetadataService {
         items
     }
 
-    private val titleProfileCache = mutableMapOf<String, TmdbTitleProfile>()
-    private val personWorksCache = mutableMapOf<String, List<TmdbSearchResult>>()
+    private val titleProfileCache = boundedConcurrentLruMap<String, TmdbTitleProfile>(128)
+    private val personWorksCache = boundedConcurrentLruMap<String, List<TmdbSearchResult>>(64)
     private val peopleCacheMutex = Mutex()
 
     /**

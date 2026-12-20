@@ -57,8 +57,17 @@ internal object DesktopIdleHeapTrim {
         // and unlike the heap it is unaffected by whether this collection decides to uncommit
         // anything at all. Off the event thread: a concurrent explicit GC blocks its caller.
         thread(isDaemon = true, name = "nuvio-hidden-heap-trim") {
+            evictCleanCachesNow()
             com.nuvio.app.core.ui.MemoryTrimLog.trim(reason = "window hidden") { System.gc() }
         }
+    }
+
+    private fun evictCleanCachesNow() {
+        val now = System.currentTimeMillis()
+        runCatching { com.nuvio.app.core.storage.DesktopStorage.evictIdleStores(now, idleMs = 0L) }
+        runCatching { com.nuvio.app.features.details.LightweightMetaDiskCache.evictIfIdle(now, idleMs = 0L) }
+        runCatching { com.nuvio.app.features.tmdb.TmdbCardDiskCache.evictIfIdle(now, idleMs = 0L) }
+        runCatching { com.nuvio.app.features.mdblist.MdbListMetadataService.evictIfIdle(now, idleMs = 0L) }
     }
 
     /**
@@ -80,6 +89,7 @@ internal object DesktopIdleHeapTrim {
     fun onPlaybackStarted() {
         val generation = playbackTrimGeneration.incrementAndGet()
         thread(isDaemon = true, name = "nuvio-playback-heap-trim") {
+            evictCleanCachesNow()
             com.nuvio.app.core.ui.MemoryTrimLog.trim(reason = "playback started") { System.gc() }
             // Where the memory is, once the trim has settled and again when playback has filled its
             // buffers: so two builds or two sessions can be compared part by part, not by one total.

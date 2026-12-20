@@ -1506,6 +1506,7 @@ fun main(args: Array<String>) {
                     com.nuvio.app.features.panelring.PanelRingHint()
                     com.nuvio.app.features.input.GamepadCursorHint()
                     com.nuvio.app.features.input.OnScreenKeyboardOverlay()
+                    com.nuvio.app.core.ui.FrameClockProbeFocusObserver(window)
                     com.nuvio.app.core.ui.FrameCadenceTelemetry()
                     com.nuvio.app.core.ui.FrameBudgetTelemetry()
                     com.nuvio.app.core.ui.SteadyFramePacingEffect(window)
