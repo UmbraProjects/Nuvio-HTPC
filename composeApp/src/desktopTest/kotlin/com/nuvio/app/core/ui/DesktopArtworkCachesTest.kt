@@ -82,6 +82,26 @@ class DesktopArtworkCachesTest {
     }
 
     @Test
+    fun `updating browsing budget shrinks immediately and preserves playback cap`() {
+        val policy = DesktopArtworkCacheCoordinator({}, {})
+        val memory = cache(128L * 1024 * 1024)
+        policy.register(memory)
+        val entrySize = 24L * 1024 * 1024
+        repeat(4) { memory[MemoryCache.Key("$it")] = MemoryCache.Value(image(entrySize)) }
+
+        policy.updateBrowsingBudget(48L * 1024 * 1024)
+        assertEquals(48L * 1024 * 1024, memory.maxSize)
+        assertTrue(memory.size <= 48L * 1024 * 1024)
+
+        val session = policy.beginPlayback()
+        assertEquals(PlaybackArtworkCacheBytes, memory.maxSize)
+        policy.updateBrowsingBudget(64L * 1024 * 1024)
+        assertEquals(PlaybackArtworkCacheBytes, memory.maxSize, "playback cap still wins while playing")
+        policy.endPlayback(session)
+        assertEquals(64L * 1024 * 1024, memory.maxSize, "restores to the updated browsing budget")
+    }
+
+    @Test
     fun `Coil does not become a second owner of decoded animation frames`() {
         val memory = DesktopArtworkMemoryCache(cache())
         val animation = SkiaAnimatedImage(4, 4, listOf(ImageBitmap(4, 4)), intArrayOf(100))

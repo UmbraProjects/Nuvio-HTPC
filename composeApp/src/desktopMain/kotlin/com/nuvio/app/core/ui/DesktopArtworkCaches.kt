@@ -17,10 +17,8 @@ import coil3.memory.MemoryCache
  */
 internal class DesktopArtworkMemoryCache(
     private val delegate: MemoryCache,
-    /** Read on every insert, so a change to Settings -> Advanced -> Memory use applies at once. */
-    private val maxLargeEntries: () -> Int = {
-        ImageCacheSettingsRepository.settings.value.memoryUse.largeArtworkEntries
-    },
+    /** Read on every insert, so changes to Memory use or Home display mode apply at once. */
+    private val maxLargeEntries: () -> Int = ::currentLargeArtworkEntriesCap,
 ) : MemoryCache by delegate {
 
     /**
@@ -99,6 +97,21 @@ internal class DesktopArtworkMemoryCache(
         delegate.clear()
     }
 
+    /** Re-enforces [maxLargeEntries] immediately after settings or display mode change. */
+    internal fun trimLargeEntriesToCap() {
+        val evict = synchronized(largeKeys) {
+            val cap = maxLargeEntries().coerceAtLeast(0)
+            buildList {
+                while (largeKeys.size > cap) {
+                    val oldest = largeKeys.first()
+                    largeKeys.remove(oldest)
+                    add(oldest)
+                }
+            }
+        }
+        evict.forEach(delegate::remove)
+    }
+
     internal companion object {
         /**
          * Hero-size: a 1920x1080 ARGB bitmap is 8,294,400 bytes (~7.91 MiB), which slipped under
@@ -112,7 +125,7 @@ internal class DesktopArtworkMemoryCache(
     }
 }
 
-internal const val PlaybackArtworkCacheBytes = 64L * 1024 * 1024
+internal const val PlaybackArtworkCacheBytes = 24L * 1024 * 1024
 internal const val PlaybackScaledCacheBytes = 8L * 1024 * 1024
 
 /**
@@ -142,6 +155,19 @@ internal class DesktopArtworkCacheCoordinator(
         memoryCache = cache
         browsingMaxBytes = cache.maxSize
         applyMemoryBudget()
+    }
+
+    /**
+     * Updates the browsing-mode artwork budget live (e.g. after switching Memory use, Backdrop
+     * Resolution, or Home display mode). Evicts surplus entries immediately when shrinking.
+     */
+    @Synchronized
+    fun updateBrowsingBudget(maxBytes: Long) {
+        val next = maxBytes.coerceAtLeast(0L)
+        if (browsingMaxBytes == next) return
+        browsingMaxBytes = next
+        applyMemoryBudget()
+        (memoryCache as? DesktopArtworkMemoryCache)?.trimLargeEntriesToCap()
     }
 
     /** The artwork memory cache's size and budget in bytes; null until Coil has built it. */

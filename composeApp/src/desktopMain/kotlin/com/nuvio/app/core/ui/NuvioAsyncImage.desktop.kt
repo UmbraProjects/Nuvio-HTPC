@@ -325,7 +325,7 @@ private fun Image.toScaledBitmapPainter(
  * screenfuls at every preset.
  */
 internal object ScaledBitmapCache {
-    internal const val MaxBytes = 64L * 1024 * 1024
+    internal const val MaxBytes = 24L * 1024 * 1024
 
     private val map = object : LinkedHashMap<String, ImageBitmap>(16, 0.75f, true) {}
     private var currentBytes = 0L
