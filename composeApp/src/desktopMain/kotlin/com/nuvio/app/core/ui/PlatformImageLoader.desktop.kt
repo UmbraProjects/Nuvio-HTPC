@@ -12,6 +12,7 @@ import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -67,6 +68,10 @@ internal actual fun ImageLoader.Builder.configurePlatformImageLoader(): ImageLoa
         ImageDiskCacheWarmup.install(::buildArtworkDiskCache)
         ImageDiskCacheWarmup.cache
     }.components { addDesktopArtworkComponents() }
+        // Bound concurrent image decodes so fast scrolling through dozens of poster rows cannot
+        // spin up 64 simultaneous Dispatchers.IO threads decoding full-res bitmaps in parallel.
+        // Queued requests for scrolled-past rows cancel before touching disk or allocating pixels.
+        .decoderCoroutineContext(DesktopArtworkDecodeDispatcher)
         // Per-image wait/fetch/decode timing for every load that leaves the memory cache; see the
         // listener for the log format and why it exists.
         .eventListenerFactory(ImageFetchTimingListener.Factory())
@@ -254,6 +259,13 @@ private const val BytesPerMb = 1024L * 1024L
 
 private const val IMAGE_CACHE_DIR_NAME = "image_cache"
 private const val ANIMATED_IMAGE_CACHE_DIR_NAME = "image_cache_animated"
+
+internal val DesktopArtworkDecodeParallelism: Int =
+    Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private val DesktopArtworkDecodeDispatcher =
+    Dispatchers.IO.limitedParallelism(DesktopArtworkDecodeParallelism)
 
 /**
  * The total is the user's (Settings → Advanced → Cache, 5 GB unless changed). Posters and backdrops
