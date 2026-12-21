@@ -50,8 +50,8 @@ internal fun ImageRequest.Builder.enableManagedBitmap(): ImageRequest.Builder = 
  *    double-close, revive-after-close, and EDT stalls are impossible.
  */
 internal object ManagedBitmapPool {
-    internal const val DefaultGracePeriodMs = 1_000L
-    private const val SweepIntervalMs = 250L
+    internal const val DefaultGracePeriodMs = 250L
+    private const val SweepIntervalMs = 100L
     private const val Closed = -1
 
     internal class Lease(

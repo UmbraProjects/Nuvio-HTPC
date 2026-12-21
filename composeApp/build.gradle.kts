@@ -2638,7 +2638,10 @@ val nativeCompile = tasks.register<Exec>("nativeCompile") {
             // 1-8 (avg ~2.6, 165-280 ms each), and they made up most of the worst UiStalls.
             // -H:-RemoveLoopSafepoints was tried too and made no difference.
             add("-R:MaxHeapSize=1g")
-            add("-R:MaxNewSize=192m")
+            // 128m (down from 192m, keeping MinHeapSize=512m intact so old-gen headroom is not
+            // reduced): caps transient Eden growth during fast scrolling (~50-60 MB lower peak
+            // working set) without repeating the 2026-11-28 96m+256m natural full-GC regression.
+            add("-R:MaxNewSize=128m")
             // Serial GC policy + heap floor. GraalVM 25's default policy (Adaptive2) hardcodes
             // MIN_HEAP_FREE_RATIO=0 and, once 5 full GCs have occurred (majorCount >= 5), shrinks
             // oldSize down to liveOld + paddedAveragePromoted (~15-20 MB headroom), ignoring

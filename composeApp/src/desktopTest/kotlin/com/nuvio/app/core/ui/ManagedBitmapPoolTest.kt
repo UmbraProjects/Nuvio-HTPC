@@ -243,4 +243,62 @@ class ManagedBitmapPoolTest {
         IdleHeapCollector.noteArtworkFreed(bytes * 10)
         assertEquals(0L, IdleHeapCollector.artworkDecodedPendingBytes())
     }
+
+    @Test
+    fun `hero backdrop prefetch requests opt into ManagedBitmapPool and close on eviction`() = kotlinx.coroutines.runBlocking {
+        val file = java.nio.file.Files.createTempFile("nuvio-prefetch-managed", ".jpg").toFile()
+        javax.imageio.ImageIO.write(java.awt.image.BufferedImage(128, 72, java.awt.image.BufferedImage.TYPE_INT_RGB), "jpg", file)
+        val cache = newCache(16L * 1024L * 1024L)
+        val context = coil3.PlatformContext.INSTANCE
+        val loader = coil3.ImageLoader.Builder(context)
+            .memoryCache { cache }
+            .components {
+                add(HeroBackdropPrefetchJoinInterceptor())
+                add(HighQualityBitmapDecoder.Factory())
+            }.build()
+        try {
+            val result = loader.execute(
+                coil3.request.ImageRequest.Builder(context)
+                    .data(file)
+                    .size(128, 72)
+                    .apply { extras[com.nuvio.app.features.home.components.HeroBackdropPrefetcher.PrefetchExtra] = true }
+                    .build(),
+            ) as coil3.request.SuccessResult
+            val bmp = (result.image as coil3.BitmapImage).bitmap
+            assertTrue(ManagedBitmapPool.isManaged(bmp), "prefetched hero backdrop must be managed")
+            assertFalse(bmp.isClosed)
+
+            cache.clear()
+            nowMs += 1_000L
+            assertEquals(1, ManagedBitmapPool.sweep())
+            assertTrue(bmp.isClosed, "evicted prefetched hero backdrop must close deterministically")
+        } finally {
+            loader.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `trimmed hero logos inherit ManagedBitmapPool tracking`() {
+        assertEquals(250L, ManagedBitmapPool.DefaultGracePeriodMs)
+        val input = Bitmap().apply {
+            allocN32Pixels(64, 64)
+            org.jetbrains.skia.Canvas(this).apply {
+                clear(0x00000000)
+                val paint = org.jetbrains.skia.Paint().apply { color = 0xFFFFFFFF.toInt() }
+                drawRect(org.jetbrains.skia.Rect.makeXYWH(20f, 20f, 20f, 20f), paint)
+                paint.close()
+            }
+            setImmutable()
+        }.also(ManagedBitmapPool::register)
+
+        val trimmed = trimTransparentEdges(input)
+        assertTrue(trimmed !== input, "expected transparent borders to be cropped")
+        assertTrue(ManagedBitmapPool.isManaged(trimmed), "trimmed logo output must be tracked by ManagedBitmapPool")
+
+        nowMs += 1_000L
+        assertEquals(2, ManagedBitmapPool.sweep())
+        assertTrue(input.isClosed)
+        assertTrue(trimmed.isClosed)
+    }
 }

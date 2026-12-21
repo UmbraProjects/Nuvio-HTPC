@@ -1133,11 +1133,11 @@ internal fun HeroBackdropCrossfade(
 /**
  * How many backdrops may be on screen at once.
  *
- * Every layer past the first is a live image being composited every frame, so the stack is capped
- * rather than left to grow with however fast the user is scrolling. Four leaves room for three
- * overlapping fades, which is more than a settled hero ever needs.
+ * Every layer past the first is a live 4K image being composited and pinned in [ManagedBitmapPool]
+ * (plus a GPU texture), so the stack is capped at three (base + up to two overlapping fades)
+ * rather than letting rapid focus changes stack four full-screen backdrops simultaneously.
  */
-private const val MAX_HERO_BACKDROP_LAYERS = 4
+private const val MAX_HERO_BACKDROP_LAYERS = 3
 
 /**
  * Every layer under [id] fades out together, for a backdrop that resolved with nothing to draw.

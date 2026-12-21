@@ -3731,7 +3731,15 @@ fun HomeScreen(
         val settledRowIndex = settledHeroFocus.rowIndex
         val settledItemIndex = settledHeroFocus.itemIndex
         val lastFocus = remember { intArrayOf(-1, -1, 1, 1) } // row, item, row step, item step
+        DisposableEffect(Unit) {
+            onDispose {
+                com.nuvio.app.core.ui.HeroAmbientWashPrefetch.upcoming.value = emptyList()
+            }
+        }
         LaunchedEffect(settledRowIndex, settledItemIndex, tvRows) {
+            // Clear stale hidden ambient wash prefetches immediately so rapid scrolling never
+            // churns background blur decodes; repopulate only after focus settles.
+            com.nuvio.app.core.ui.HeroAmbientWashPrefetch.upcoming.value = emptyList()
             if (lastFocus[0] == settledRowIndex) {
                 if (settledItemIndex != lastFocus[1]) lastFocus[3] = if (settledItemIndex < lastFocus[1]) -1 else 1
             } else if (lastFocus[0] >= 0) {
@@ -3764,11 +3772,15 @@ fun HomeScreen(
             }
             val models = landingItems.mapNotNull(::heroBackdropModel).distinct()
             HeroBackdropPrefetcher.request(platformContext, imageLoader, models)
-            // The wash's own URL for each (what onActiveItemChanged hands it), so it can decode its
-            // blurred copy ahead too and switch with the hero instead of after it.
-            com.nuvio.app.core.ui.HeroAmbientWashPrefetch.upcoming.value = landingItems
+            // The wash's own URL for each (what onActiveItemChanged hands it), decoded ahead only
+            // after focus settles (matching HeroBackdropPrefetcher) so scrolling doesn't blur unused neighbors.
+            val washModels = landingItems
                 .mapNotNull { it.banner ?: it.poster }
                 .distinct()
+            if (washModels.isNotEmpty()) {
+                delay(HeroBackdropPrefetcher.PrefetchSettleMs)
+                com.nuvio.app.core.ui.HeroAmbientWashPrefetch.upcoming.value = washModels
+            }
         }
     }
 
