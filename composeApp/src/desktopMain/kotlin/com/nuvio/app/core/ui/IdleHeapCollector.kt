@@ -449,6 +449,7 @@ internal object IdleHeapCollector {
                 val evictedLight = com.nuvio.app.features.details.LightweightMetaDiskCache.evictIfIdle(now)
                 val evictedTmdb = com.nuvio.app.features.tmdb.TmdbCardDiskCache.evictIfIdle(now)
                 val evictedMdb = com.nuvio.app.features.mdblist.MdbListMetadataService.evictIfIdle(now)
+                com.nuvio.app.features.home.components.HeroBackdropFramer.releaseIdleModels(now)
                 if (evictedLight + evictedTmdb + evictedMdb > 0) {
                     log.d {
                         "evicted idle disk caches: lightweightMeta=$evictedLight tmdbCard=$evictedTmdb mdblist=$evictedMdb"

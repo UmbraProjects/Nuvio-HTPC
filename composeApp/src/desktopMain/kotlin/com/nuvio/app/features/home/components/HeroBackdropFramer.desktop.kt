@@ -15,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.io.path.exists
 import kotlin.io.path.fileSize
 import kotlin.io.path.inputStream
@@ -59,7 +60,20 @@ internal actual object HeroBackdropFramer {
     actual fun peek(key: String): HeroBackdropFramingProfile? = synchronized(memory) { memory[key] }
 
     /** Loads onnxruntime and both models (once; the result is cached). For the native self-test. */
-    fun modelsAvailable(): Boolean = FramingModels.get() != null
+    fun modelsAvailable(): Boolean = FramingModels.modelsAvailable()
+
+    /**
+     * Closes the native ONNX sessions when they have sat unused for at least [idleMs]. Safe to call
+     * from any thread; returns `false` without blocking if an analysis is currently running.
+     */
+    fun releaseIdleModels(
+        nowMs: Long = FramingModels.clockMs(),
+        idleMs: Long = DefaultModelIdleMs,
+    ): Boolean = FramingModels.releaseIfIdle(nowMs = nowMs, idleMs = idleMs)
+
+    internal fun areModelsLoaded(): Boolean = FramingModels.isLoaded()
+
+    internal const val DefaultModelIdleMs = 30_000L
 
     actual suspend fun profile(key: String, image: Image?): HeroBackdropFramingProfile? =
         profile(key, image, background = false)
@@ -153,7 +167,7 @@ internal actual object HeroBackdropFramer {
  * Analyses unpremultiplied RGBA pixels, touching no cache. Null when the models cannot load.
  */
 internal fun analyzeHeroBackdropPixels(rgba: ByteArray, width: Int, height: Int): HeroBackdropFramingProfile? =
-    FramingModels.get()?.analyze(rgba, width, height)
+    FramingModels.analyze(rgba, width, height)
 
 /**
  * The two ONNX sessions, loaded once on first use.
@@ -324,24 +338,75 @@ private class FramingModels private constructor(
         }
     }
 
+    fun close() {
+        runCatching { saliency.close() }
+        runCatching { faces.close() }
+    }
+
     companion object {
+        private val sessionLock = ReentrantLock()
         @Volatile private var loaded: FramingModels? = null
         @Volatile private var failed = false
+        @Volatile private var lastUsedAtMs = 0L
+        @Volatile internal var clockMs: () -> Long = System::currentTimeMillis
 
-        fun get(): FramingModels? {
+        fun isLoaded(): Boolean = loaded != null
+
+        fun modelsAvailable(): Boolean {
+            sessionLock.lock()
+            try {
+                getLocked() ?: return false
+                lastUsedAtMs = clockMs()
+                return true
+            } finally {
+                sessionLock.unlock()
+            }
+        }
+
+        fun analyze(rgba: ByteArray, width: Int, height: Int): HeroBackdropFramingProfile? {
+            sessionLock.lock()
+            try {
+                val models = getLocked() ?: return null
+                return try {
+                    models.analyze(rgba, width, height)
+                } finally {
+                    lastUsedAtMs = clockMs()
+                }
+            } finally {
+                sessionLock.unlock()
+            }
+        }
+
+        fun releaseIfIdle(nowMs: Long, idleMs: Long): Boolean {
+            if (loaded == null) return false
+            if (idleMs > 0L && nowMs - lastUsedAtMs < idleMs) return false
+            if (!sessionLock.tryLock()) return false
+            val toClose = try {
+                val current = loaded ?: return false
+                if (idleMs > 0L && nowMs - lastUsedAtMs < idleMs) return false
+                loaded = null
+                current
+            } finally {
+                sessionLock.unlock()
+            }
+            toClose.close()
+            framingLog.i { "Released idle backdrop framing ONNX sessions" }
+            return true
+        }
+
+        private fun getLocked(): FramingModels? {
             loaded?.let { return it }
             if (failed) return null
-            synchronized(this) {
-                loaded?.let { return it }
-                if (failed) return null
-                return runCatching { load() }
-                    .onFailure {
-                        failed = true
-                        framingLog.w(it) { "Backdrop framing models unavailable; using the manual position" }
-                    }
-                    .getOrNull()
-                    ?.also { loaded = it }
-            }
+            return runCatching { load() }
+                .onFailure {
+                    failed = true
+                    framingLog.w(it) { "Backdrop framing models unavailable; using the manual position" }
+                }
+                .getOrNull()
+                ?.also {
+                    loaded = it
+                    lastUsedAtMs = clockMs()
+                }
         }
 
         private fun load(): FramingModels {
@@ -351,13 +416,27 @@ private class FramingModels private constructor(
                 val bytes = checkNotNull(PackagedResources.open("backdrop-framing/$name")) {
                     "Missing model resource $name"
                 }.use { it.readBytes() }
-                val options = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(2)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                return OrtSession.SessionOptions().use { options ->
+                    options.setIntraOpNumThreads(2)
+                    options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    // ONNX Runtime's default CPU BFCArena + memory pattern cache retains ~550-600 MB
+                    // of power-of-2 workspace chunks for u2netp + yunet forever after first use
+                    // (2026-12-21: unattributedNative jumped 351 -> 982 MB after 4 runs and stayed
+                    // at 914 MB after 2 Full GCs). Disabling the arena lets intermediate tensors
+                    // return to the OS allocator immediately after each inference.
+                    options.setCPUArenaAllocator(false)
+                    options.setMemoryPatternOptimization(false)
+                    environment.createSession(bytes, options)
                 }
-                return environment.createSession(bytes, options)
             }
-            return FramingModels(environment, session("u2netp.onnx"), session("yunet.onnx"))
+            val saliency = session("u2netp.onnx")
+            val faces = try {
+                session("yunet.onnx")
+            } catch (error: Throwable) {
+                runCatching { saliency.close() }
+                throw error
+            }
+            return FramingModels(environment, saliency, faces)
         }
     }
 }
