@@ -3502,7 +3502,15 @@ fun HomeScreen(
             rowIndex = tvFocusedRowIndex,
             item = tvFocusedHeroItemLive,
         ),
-        hold = heroAwaitingPointer && mouseActivity.isMouseActive,
+        // Hold while the mouse is actively wheel-scrolling (TV/snap lock or free-scroll motion) or
+        // awaiting the hovered card after a row slide so passed-over rows never flash their backdrops.
+        hold = mouseActivity.isMouseActive && (
+            heroAwaitingPointer ||
+                immersiveWheelLocked ||
+                (!tvModeEnabled && currentListState.isScrollInProgress)
+            ),
+        pointerDriven = mouseActivity.isMouseActive,
+        resetKey = heroModeKey,
     )
     val tvFocusedHeroItemRaw = settledHeroFocus.item
     SideEffect {
