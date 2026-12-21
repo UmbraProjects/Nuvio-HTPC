@@ -104,6 +104,47 @@ class HeroBackdropFramingTest {
         assertFalse(HeroBackdropFramer.areModelsLoaded())
     }
 
+    @Test
+    fun streamingReadbackDownscalesLargeBitmapWithoutFullCopyAndMatchesAreaResample() {
+        val srcW = 1280
+        val srcH = 720
+        val info = ImageInfo(srcW, srcH, ColorType.RGBA_8888, ColorAlphaType.UNPREMUL)
+        val fullRgba = ByteArray(srcW * srcH * 4)
+        for (y in 0 until srcH) {
+            for (x in 0 until srcW) {
+                val i = (y * srcW + x) * 4
+                fullRgba[i] = ((x * 255) / srcW).toByte()
+                fullRgba[i + 1] = ((y * 255) / srcH).toByte()
+                fullRgba[i + 2] = (((x + y) * 127) / (srcW + srcH)).toByte()
+                fullRgba[i + 3] = 0xFF.toByte()
+            }
+        }
+        val bitmap = Bitmap().apply {
+            allocPixels(info)
+            installPixels(info, fullRgba, srcW * 4)
+        }
+        try {
+            val sample = assertNotNull(HeroBackdropFramer.readRgbaForFraming(bitmap))
+            assertEquals(640, sample.width)
+            assertEquals(360, sample.height)
+            assertEquals(srcW, sample.sourceWidth)
+            assertEquals(srcH, sample.sourceHeight)
+
+            val ref = areaResample(fullRgba, srcW, srcH, 640, 360)
+            var maxErr = 0f
+            for (p in 0 until 640 * 360) {
+                for (c in 0 until 3) {
+                    val got = (sample.rgba[p * 4 + c].toInt() and 0xFF).toFloat()
+                    val err = abs(got - ref[p * 3 + c])
+                    if (err > maxErr) maxErr = err
+                }
+            }
+            assertTrue(maxErr <= 1f, "Expected streaming downscale within 1 LSB of areaResample, maxErr=$maxErr")
+        } finally {
+            bitmap.close()
+        }
+    }
+
     /**
      * Parity with the Python bench the weights were tuned on. Opt-in: point
      * NUVIO_FRAMING_BENCH at a folder of `<name>.jpg` backdrops plus `expected.txt`

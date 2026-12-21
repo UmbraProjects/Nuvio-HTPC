@@ -367,6 +367,7 @@ internal object IdleHeapCollector {
     private val started = AtomicBoolean(false)
     private var lastRunAtMs = 0L
     private var lastStoreEvictAtMs = 0L
+    private var lastFramingModelCheckAtMs = 0L
     private val artworkDecodedSinceFull = AtomicLong(0L)
     private val evictedIdleMemoryPending = AtomicBoolean(false)
 
@@ -440,6 +441,10 @@ internal object IdleHeapCollector {
             StartupYoungGcTrace.sample()
             HeapTrendTrace.sample()
             val now = System.currentTimeMillis()
+            if (now - lastFramingModelCheckAtMs >= 5_000L) {
+                lastFramingModelCheckAtMs = now
+                com.nuvio.app.features.home.components.HeroBackdropFramer.releaseIdleModels(now)
+            }
             if (now - lastStoreEvictAtMs >= 30_000L) {
                 lastStoreEvictAtMs = now
                 val evictedChars = com.nuvio.app.core.storage.DesktopStorage.evictIdleStores(now)
@@ -449,7 +454,6 @@ internal object IdleHeapCollector {
                 val evictedLight = com.nuvio.app.features.details.LightweightMetaDiskCache.evictIfIdle(now)
                 val evictedTmdb = com.nuvio.app.features.tmdb.TmdbCardDiskCache.evictIfIdle(now)
                 val evictedMdb = com.nuvio.app.features.mdblist.MdbListMetadataService.evictIfIdle(now)
-                com.nuvio.app.features.home.components.HeroBackdropFramer.releaseIdleModels(now)
                 if (evictedLight + evictedTmdb + evictedMdb > 0) {
                     log.d {
                         "evicted idle disk caches: lightweightMeta=$evictedLight tmdbCard=$evictedTmdb mdblist=$evictedMdb"

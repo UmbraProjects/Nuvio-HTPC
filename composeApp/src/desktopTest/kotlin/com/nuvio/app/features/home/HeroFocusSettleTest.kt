@@ -209,4 +209,25 @@ class HeroFocusSettleTest {
         assertEquals("breaking_bad", shown)
         assertEquals(listOf("breaking_bad", null, "breaking_bad"), observed)
     }
+
+    @Test
+    fun `ahead enrichment slices Discover rows around focus while keeping Home whole`() {
+        val items = List(100) { i ->
+            MetaPreview(
+                id = "tmdb:$i",
+                type = "series",
+                name = "Show $i",
+            )
+        }
+        assertEquals(100, selectAheadEnrichmentItems(items, centerIndex = 0, wholeRow = true).size)
+
+        val atStart = selectAheadEnrichmentItems(items, centerIndex = 0, wholeRow = false)
+        assertEquals((0..10).map { "tmdb:$it" }, atStart.map { it.id })
+
+        val inMiddle = selectAheadEnrichmentItems(items, centerIndex = 20, wholeRow = false)
+        assertEquals((16..30).map { "tmdb:$it" }, inMiddle.map { it.id })
+
+        val atEnd = selectAheadEnrichmentItems(items, centerIndex = 99, wholeRow = false)
+        assertEquals((95..99).map { "tmdb:$it" }, atEnd.map { it.id })
+    }
 }

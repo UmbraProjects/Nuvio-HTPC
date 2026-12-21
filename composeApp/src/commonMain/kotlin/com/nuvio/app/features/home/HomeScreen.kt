@@ -3683,16 +3683,29 @@ fun HomeScreen(
     }
     val aheadHomeMode = displayMode is HomeContentMode.Normal
     val aheadRowWindow = if (aheadHomeMode) -1 else tvFocusedRowIndex
+    val aheadItemBucket = if (aheadHomeMode) -1 else (tvFocus.itemIndex.coerceAtLeast(0) / AHEAD_ENRICH_BUCKET_SIZE)
     if (heroFollowsFocusedItem && !posterCardStyle.catalogLandscapeModeEnabled) {
-        LaunchedEffect(focusRowKeys, enabledAddonCount, tmdbSettingsUiState.heroImageSource, aheadHomeMode, aheadRowWindow) {
+        LaunchedEffect(
+            focusRowKeys,
+            enabledAddonCount,
+            tmdbSettingsUiState.heroImageSource,
+            aheadHomeMode,
+            aheadRowWindow,
+            aheadItemBucket,
+        ) {
             val rows = tvRows
             val nearestFirst = rows.indices
                 .filter { aheadHomeMode || kotlin.math.abs(it - aheadRowWindow) <= 1 }
                 .sortedBy { kotlin.math.abs(it - tvFocusedRowIndex.coerceAtLeast(0)) }
             val tvdbForShows = tmdbSettingsUiState.heroImageSource == HeroImageSource.TmdbMoviesTvdbShows
+            val centerItem = tvFocus.itemIndex.coerceAtLeast(0)
             val permits = Semaphore(4)
             for (rowIndex in nearestFirst) {
-                val pending = rows[rowIndex].metaItems.orEmpty()
+                val pending = selectAheadEnrichmentItems(
+                    items = rows[rowIndex].metaItems.orEmpty(),
+                    centerIndex = centerItem,
+                    wholeRow = aheadHomeMode,
+                )
                     .map { it.withNormalizedHeroBackdrop() }
                     .distinctBy { canonicalHeroKey(it.type, it.id) }
                     .filter { raw ->
@@ -3706,15 +3719,17 @@ fun HomeScreen(
                             )
                     }
                 if (pending.isEmpty()) continue
-                val resolved = pending.map { raw ->
-                    async {
-                        permits.withPermit {
-                            runCatching { resolveFocusedHeroItem(raw, normalHomeMode = aheadHomeMode, tvdbForShows = tvdbForShows) }
-                                .onFailure { if (it is CancellationException) throw it }
-                                .getOrNull()
+                val resolved = withContext(TmdbBackgroundLane) {
+                    pending.map { raw ->
+                        async {
+                            permits.withPermit {
+                                runCatching { resolveFocusedHeroItem(raw, normalHomeMode = aheadHomeMode, tvdbForShows = tvdbForShows) }
+                                    .onFailure { if (it is CancellationException) throw it }
+                                    .getOrNull()
+                            }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
                 resolved.filterNotNull().forEach { (enriched, _) ->
                     // The focused pass may have landed first; never replace a fuller answer.
                     val known = heroEnrichmentMap[canonicalHeroKey(enriched.type, enriched.id)]
@@ -7284,6 +7299,28 @@ internal fun MetaPreview.heroNeedsMetadataFetch(
  * artwork prewarm, so what gets warmed is the backdrop and logo the hero would actually show.
  * [onMetaMissing] runs when no provider answered, so the prewarm can hold off retrying it.
  */
+private const val AHEAD_ENRICH_BUCKET_SIZE = 6
+private const val AHEAD_ENRICH_LOOKBEHIND = 4
+private const val AHEAD_ENRICH_LOOKAHEAD = 10
+
+/**
+ * Slices a row for ahead hero-enrichment. Home rows are small and prewarmed, so the whole row is
+ * scanned; Discover/Search/Library rows can hold 100+ uncached titles (some series with 4,000+
+ * episodes), so enriching past a window around [centerIndex] caused minutes of idle HTTP + heap
+ * churn after opening Discover.
+ */
+internal fun selectAheadEnrichmentItems(
+    items: List<MetaPreview>,
+    centerIndex: Int,
+    wholeRow: Boolean,
+): List<MetaPreview> {
+    if (wholeRow || items.isEmpty()) return items
+    val clampedCenter = centerIndex.coerceIn(0, items.lastIndex)
+    val start = (clampedCenter - AHEAD_ENRICH_LOOKBEHIND).coerceAtLeast(0)
+    val endExclusive = (clampedCenter + AHEAD_ENRICH_LOOKAHEAD + 1).coerceAtMost(items.size)
+    return items.subList(start, endExclusive)
+}
+
 internal suspend fun resolveFocusedHeroItem(
     raw: MetaPreview,
     normalHomeMode: Boolean,
