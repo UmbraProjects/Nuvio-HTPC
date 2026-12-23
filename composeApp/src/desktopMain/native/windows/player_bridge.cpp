@@ -2688,9 +2688,11 @@ public:
         if (std::chrono::steady_clock::now() - startupStartedAt > std::chrono::seconds(30)) return;
         // The same gate the resume seek and the SVP install use: this file's real stream.
         if (!videoParametersLookResolved()) return;
-        const std::string primaries = stringProperty("video-params/primaries", "");
+        std::string primaries = stringProperty("video-params/primaries", "");
+        if (primaries.empty()) primaries = stringProperty("video-dec-params/primaries", "");
         if (primaries.empty()) return;
-        const std::string gamma = stringProperty("video-params/gamma", "");
+        std::string gamma = stringProperty("video-params/gamma", "");
+        if (gamma.empty()) gamma = stringProperty("video-dec-params/gamma", "");
         if (gamma.empty()) return;
         const bool hdr = isHdrContent(primaries, gamma);
         lastReportedHdrState = hdr ? 1 : 0;
@@ -7540,8 +7542,10 @@ private:
                 // the anime shader chain back while the size is unknown, so reporting the size
                 // second would cost an extra full video-profile pass on every load.
                 reportVideoSourceSize();
-                const std::string resolvedPrimaries = stringProperty("video-params/primaries", "");
-                const std::string resolvedGamma = stringProperty("video-params/gamma", "");
+                std::string resolvedPrimaries = stringProperty("video-params/primaries", "");
+                if (resolvedPrimaries.empty()) resolvedPrimaries = stringProperty("video-dec-params/primaries", "");
+                std::string resolvedGamma = stringProperty("video-params/gamma", "");
+                if (resolvedGamma.empty()) resolvedGamma = stringProperty("video-dec-params/gamma", "");
                 const bool hdrStateRead = !resolvedPrimaries.empty() && !resolvedGamma.empty();
                 // A just-installed SVP graph leaves video-params empty here; the tick read them
                 // before it went in (tryReportHdrStateFromParams).

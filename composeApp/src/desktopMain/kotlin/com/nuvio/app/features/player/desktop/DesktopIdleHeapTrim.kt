@@ -2,6 +2,9 @@ package com.nuvio.app.features.player.desktop
 
 import co.touchlab.kermit.Logger
 import com.nuvio.app.core.ui.DesktopArtworkCaches
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -187,6 +190,22 @@ internal object DesktopIdleHeapTrim {
      * On its own daemon thread because a concurrent explicit GC blocks its caller until the cycle
      * completes, and this is called from the UI's coroutine.
      */
+    private val _playbackFirstFrameRendered = MutableStateFlow(false)
+    /** True once the active player surface has rendered its first frame (`playbackRestart`). */
+    val playbackFirstFrameRendered: StateFlow<Boolean> = _playbackFirstFrameRendered.asStateFlow()
+
+    fun notePlaybackOpening() {
+        _playbackFirstFrameRendered.value = false
+    }
+
+    fun notePlaybackFirstFrameRendered() {
+        _playbackFirstFrameRendered.value = true
+    }
+
+    fun notePlaybackClosed() {
+        _playbackFirstFrameRendered.value = false
+    }
+
     private const val PlaybackMinuteMillis = 60_000L
     private const val PlaybackFiveMinuteExtraMillis = 240_000L
     private val playbackTrimGeneration = java.util.concurrent.atomic.AtomicLong(0L)
