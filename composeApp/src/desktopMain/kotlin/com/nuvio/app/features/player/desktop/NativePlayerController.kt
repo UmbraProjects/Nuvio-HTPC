@@ -3288,11 +3288,20 @@ internal fun withMpvFilenameHint(url: String, title: String): String {
  * an `.aac` name playing. Not live TV, which sets demuxer options of its own.
  */
 internal fun hlsDemuxerMpvOption(sourceUrl: String): String? =
-    if (sourceUrl.isHlsPlaylistUrl() && !com.nuvio.app.features.iptv.IptvPlaybackSession.isIptvUrl(sourceUrl)) {
+    if (
+        sourceUrl.isHlsPlaylistUrl() &&
+        !com.nuvio.app.features.iptv.IptvPlaybackSession.isIptvUrl(sourceUrl) &&
+        !isGoogleVideoHlsUrl(sourceUrl)
+    ) {
         "demuxer-lavf-o=http_persistent=0,extension_picky=0"
     } else {
         null
     }
+
+private fun isGoogleVideoHlsUrl(sourceUrl: String): Boolean {
+    val host = runCatching { java.net.URI(sourceUrl).host?.lowercase() }.getOrNull() ?: return false
+    return host == "googlevideo.com" || host.endsWith(".googlevideo.com")
+}
 
 internal fun directMediaNetworkTimeoutOption(sourceUrl: String): String? =
     if (PlaybackRedirectResolver.isDirectMediaHost(sourceUrl)) {
