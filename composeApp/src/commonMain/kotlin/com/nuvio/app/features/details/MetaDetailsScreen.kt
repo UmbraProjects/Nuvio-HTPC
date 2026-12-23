@@ -393,10 +393,14 @@ fun MetaDetailsScreen(
         displayedMeta != null &&
         displayedMeta.type.lowercase().let { it == "movie" || it == "series" || it == "show" || it == "tv" }
 
-    LaunchedEffect(displayedMeta?.id) {
+    // Wait for the real (non-seed) record before running secondary screen effects: on `tmdb:`
+    // routes the seed carries the `tmdb:` id until the addon answers with `tt…`, so firing on the
+    // seed ran HeroDiscoveryMetadataService (miss + fetchHeroSummary), Trakt comments and
+    // refreshEpisodeProgress twice in a row.
+    LaunchedEffect(type, id, isSeedPreview, displayedMeta != null) {
         deferredMetaWorkAllowed = false
-        if (displayedMeta != null) {
-            delay(250)
+        if (displayedMeta != null && !isSeedPreview) {
+            delay(100)
             deferredMetaWorkAllowed = true
         }
     }
@@ -511,27 +515,41 @@ fun MetaDetailsScreen(
         )
     }
 
+    DisposableEffect(type, id) {
+        onDispose { MetaDetailsRepository.cancelBackgroundCompletion(type, id) }
+    }
+
     LaunchedEffect(type, id, displayedMeta, isSeedPreview, autoLoadAttempted) {
         if (!autoLoadAttempted && (displayedMeta == null || isSeedPreview)) {
             autoLoadAttempted = true
-            MetaDetailsRepository.load(type, id)
+            if (!(uiState.isLoading && MetaDetailsRepository.stateBelongsTo(type, id))) {
+                MetaDetailsRepository.load(type, id)
+            }
         }
     }
 
-    LaunchedEffect(
-        type,
-        id,
-        displayedMeta?.id,
-        isSeedPreview,
-        uiState.isLoading,
+    val reloadableSettingsKey = remember(
         traktSettingsUiState.moreLikeThisSource,
         traktAuthUiState.mode,
         tmdbSettingsUiState.enabled,
         tmdbSettingsUiState.useMoreLikeThis,
         tmdbSettingsUiState.language,
     ) {
-        if (displayedMeta != null && !isSeedPreview && !uiState.isLoading) {
-            MetaDetailsRepository.load(type, id)
+        listOf(
+            traktSettingsUiState.moreLikeThisSource,
+            traktAuthUiState.mode,
+            tmdbSettingsUiState.enabled,
+            tmdbSettingsUiState.useMoreLikeThis,
+            tmdbSettingsUiState.language,
+        )
+    }
+    var lastObservedReloadSettings by remember(type, id) { mutableStateOf(reloadableSettingsKey) }
+    LaunchedEffect(type, id, reloadableSettingsKey) {
+        if (reloadableSettingsKey != lastObservedReloadSettings) {
+            lastObservedReloadSettings = reloadableSettingsKey
+            if (displayedMeta != null && !isSeedPreview && !uiState.isLoading) {
+                MetaDetailsRepository.load(type, id)
+            }
         }
     }
 
@@ -765,8 +783,8 @@ fun MetaDetailsScreen(
                 val progressByVideoId = remember(watchProgressUiState.entries) {
                     watchProgressUiState.byVideoId
                 }
-                LaunchedEffect(meta.id, meta.type, watchProgressUiState.hasLoadedRemoteProgress) {
-                    if (meta.type.lowercase() in setOf("series", "show", "tv", "tvshow")) {
+                LaunchedEffect(meta.id, meta.type, isSeedPreview, watchProgressUiState.hasLoadedRemoteProgress) {
+                    if (!isSeedPreview && meta.type.lowercase() in setOf("series", "show", "tv", "tvshow")) {
                         WatchProgressRepository.refreshEpisodeProgress(meta.id)
                     }
                 }
@@ -896,9 +914,15 @@ fun MetaDetailsScreen(
                     meta.tmdbId ?: meta.id.removePrefix("tmdb:").substringBefore(':').toIntOrNull()
                         .takeIf { meta.id.startsWith("tmdb:") }
                     ).takeIf { meta.imdbTmdbIdentityTrusted }
-                val sameCastRaw by produceState(emptyList<MetaPreview>(), sameCastTmdbId, meta.type, sameCastEnabled) {
+                val sameCastRaw by produceState(
+                    emptyList<MetaPreview>(),
+                    sameCastTmdbId,
+                    meta.type,
+                    sameCastEnabled,
+                    deferredMetaWorkAllowed,
+                ) {
                     value = emptyList()
-                    if (!sameCastEnabled || sameCastTmdbId == null) return@produceState
+                    if (!deferredMetaWorkAllowed || !sameCastEnabled || sameCastTmdbId == null) return@produceState
                     value = TmdbMetadataService.fetchSameCast(
                         tmdbId = sameCastTmdbId,
                         mediaType = if (meta.type.trim().lowercase() == "movie") "movie" else "tv",

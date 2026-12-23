@@ -140,19 +140,31 @@ object MetaDetailsRepository {
             isTvType &&
             TvdbSettingsRepository.snapshot().hasApiKey
 
+        // Discover and TMDB rails open with `tmdb:<id>`, while lightweightMetaCache and fetch()
+        // key on the resolved IMDb id (`tt…`). Checking the synchronous in-memory alias lets frame 1
+        // hit the artwork that Home/Discover already warmed instead of painting blank until warm finishes.
+        val aliasId = id.takeIf { it.startsWith("tmdb:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.substringBefore(':')
+            ?.toIntOrNull()
+            ?.let { tmdbNum -> TmdbService.peekTmdbToImdb(tmdbNum, type) }
+            ?.takeIf { it.isNotBlank() && it != id }
+        val candidateIds = if (aliasId != null) listOf(id, aliasId) else listOf(id)
+
         // `:enrich=true` and `:hero` have already run TmdbMetadataService.enrichMeta (so their
         // background is TMDB's final backdrop_path), whereas `lightweightMetaCache` is the only
         // cache that carries TVDB artwork for TV shows.
-        val tmdbEnrichedCached = listOf("$type:$id:enrich=true", "$type:$id:hero")
+        val tmdbEnrichedCached = candidateIds.flatMap { cid -> listOf("$type:$cid:enrich=true", "$type:$cid:hero") }
             .firstNotNullOfOrNull { key -> cachedMetaByRequestKey[key]?.baseMeta }
-        val lightweightKeys = if (preferTmdbArtwork) {
-            listOf("$type:$id:tmdb", "$type:$id:addon")
-        } else {
-            listOf("$type:$id:addon", "$type:$id:tmdb")
+        val lightweightKeys = candidateIds.flatMap { cid ->
+            if (preferTmdbArtwork) listOf("$type:$cid:tmdb", "$type:$cid:addon")
+            else listOf("$type:$cid:addon", "$type:$cid:tmdb")
         }
         val lightweightCached = lightweightKeys
             .firstNotNullOfOrNull { key -> lightweightMetaCache[key] }
-        val baseCached = cachedMetaByRequestKey["$type:$id:enrich=false"]?.baseMeta
+        val baseCached = candidateIds.firstNotNullOfOrNull { cid ->
+            cachedMetaByRequestKey["$type:$cid:enrich=false"]?.baseMeta
+        }
         val cached = if (tvdbActiveForType) {
             lightweightCached ?: tmdbEnrichedCached ?: baseCached
         } else {
@@ -168,6 +180,7 @@ object MetaDetailsRepository {
         val resolvedBg: String? = when {
             tvdbActiveForType -> lightweightCached?.background?.takeIf { it.isTvdbArtworkUrl() }
             preferTmdbArtwork -> tmdbEnrichedCached?.background?.takeIf { it.isNotBlank() && !isMetahubUrl(it) }
+                ?: lightweightCached?.background?.takeIf { it.isNotBlank() && it.contains("image.tmdb.org", ignoreCase = true) }
             else -> cached?.background?.takeIf { it.isNotBlank() }
                 ?: preview?.banner?.takeIf { it.isNotBlank() }
         }
@@ -242,6 +255,9 @@ object MetaDetailsRepository {
         PerfTelemetry.count("MetaDetailsRepository.load")
         log.d { "load() called — type=$type id=$id" }
         val requestKey = "$type:$id"
+        if (backgroundCompletionKey != requestKey) {
+            cancelBackgroundCompletionInternal()
+        }
 
         // A media server's own title (a server: id): its details come from the server itself.
         com.nuvio.app.features.servers.ServerItemRef.parse(id)?.let { ref ->
@@ -270,6 +286,7 @@ object MetaDetailsRepository {
                 ?.let { cachedMeta ->
                     _uiState.value = MetaDetailsUiState(meta = cachedMeta.withUnreleasedFilter())
                     activeRequestKey = requestKey
+                    resumePendingSeasonCompletion(requestKey)
                     return
                 }
 
@@ -277,6 +294,7 @@ object MetaDetailsRepository {
             if (!shouldEnrichForMetaScreen(cachedBaseMeta, id, mdbListSettings)) {
                 _uiState.value = MetaDetailsUiState(meta = cachedBaseMeta.withUnreleasedFilter())
                 activeRequestKey = requestKey
+                resumePendingSeasonCompletion(requestKey)
                 return
             }
 
@@ -330,10 +348,43 @@ object MetaDetailsRepository {
         )
 
         scope.launch {
+            val tmdbSettingsSnapshot = TmdbSettingsRepository.snapshot()
+            val isTvTypeForWarm = type.equals("series", ignoreCase = true) || type.equals("anime", ignoreCase = true)
+            val tvdbActiveForWarm = tmdbSettingsSnapshot.heroImageSource == HeroImageSource.TmdbMoviesTvdbShows &&
+                isTvTypeForWarm &&
+                TvdbSettingsRepository.snapshot().hasApiKey
+            val tmdbWarmEnabled = tmdbSettingsSnapshot.enabled && tmdbSettingsSnapshot.hasApiKey
+
+            // On a `tmdb:` route we already have the TMDB numeric id, so start tmdbWarm immediately
+            // in parallel with resolveMetaLookupId instead of waiting behind /external_ids.
+            // ShowOnly uses the videos appended to `tv/{id}` directly without a sequential
+            // `/season/{S}/videos` round trip on the critical path; per-season trailers load in
+            // the background right after the page is shown.
+            val earlyTmdbWarm = if (tmdbWarmEnabled && id.startsWith("tmdb:", ignoreCase = true)) {
+                val earlyStub = seedMeta?.copy(id = id, type = type)
+                    ?: MetaDetails(id = id, type = type, name = "")
+                async(Dispatchers.Default) {
+                    withTimeoutOrNull(TMDB_ENRICH_TIMEOUT_MS) {
+                        runCatching {
+                            TmdbMetadataService.enrichMeta(
+                                meta = earlyStub,
+                                fallbackItemId = id,
+                                settings = tmdbSettingsSnapshot,
+                                trailerScope = TmdbMetadataService.TrailerScope.ShowOnly,
+                                includeEpisodes = false,
+                            )
+                        }.getOrNull()
+                    }
+                }
+            } else {
+                null
+            }
+
             val metaLookupId = resolveMetaLookupId(itemId = id, itemType = type)
             val manifests = findMetaManifests(type = type, id = metaLookupId)
 
             if (manifests.isEmpty()) {
+                earlyTmdbWarm?.join()
                 val tmdbMeta = tryFetchTmdbFallbackMeta(type = type, id = id)
                 if (tmdbMeta != null) {
                     publishLoadedMeta(
@@ -358,20 +409,13 @@ object MetaDetailsRepository {
             }
 
             // Warm TMDB details & artwork in parallel with the addon /meta request:
-            // 1) Runs concurrently instead of waiting 400-700ms behind the addon HTTP call.
-            // 2) Uses the exact same SingleSeason trailer scope as publishProgressively's firstPass,
-            //    so decorateAddonMeta hits TmdbMetadataService's enrichmentCache with zero extra calls.
-            //    The addon path waits for this TMDB part only ([tmdbWarm]), never for TVDB.
+            // 1) Runs concurrently instead of waiting behind the addon HTTP call.
+            // 2) Uses SingleSeason trailer scope; TmdbMetadataService reuses the base full
+            //    enrichment when fullDecoration upgrades to AllSeasons with zero duplicate movie/tv calls.
             // 3) Patches the visible seed's missing backdrop/logo once TMDB (and TVDB) respond.
-            val tmdbSettingsSnapshot = TmdbSettingsRepository.snapshot()
-            val isTvTypeForWarm = type.equals("series", ignoreCase = true) || type.equals("anime", ignoreCase = true)
-            val tvdbActiveForWarm = tmdbSettingsSnapshot.heroImageSource == HeroImageSource.TmdbMoviesTvdbShows &&
-                isTvTypeForWarm &&
-                TvdbSettingsRepository.snapshot().hasApiKey
-            val tmdbWarmEnabled = tmdbSettingsSnapshot.enabled && tmdbSettingsSnapshot.hasApiKey
             val warmStub = seedMeta?.copy(id = metaLookupId, type = type)
                 ?: MetaDetails(id = metaLookupId, type = type, name = "")
-            val tmdbWarm = if (tmdbWarmEnabled) {
+            val tmdbWarm = earlyTmdbWarm ?: if (tmdbWarmEnabled) {
                 async(Dispatchers.Default) {
                     withTimeoutOrNull(TMDB_ENRICH_TIMEOUT_MS) {
                         runCatching {
@@ -379,13 +423,72 @@ object MetaDetailsRepository {
                                 meta = warmStub,
                                 fallbackItemId = metaLookupId,
                                 settings = tmdbSettingsSnapshot,
-                                trailerScope = TmdbMetadataService.TrailerScope.SingleSeason(
-                                    preferredTrailerSeason(metaLookupId),
-                                ),
+                                trailerScope = TmdbMetadataService.TrailerScope.ShowOnly,
                                 includeEpisodes = false,
                             )
                         }.getOrNull()
                     }
+                }
+            } else {
+                null
+            }
+            // Start secondary details enrichments (MDBList, IMDb interests, Trakt/SIMKL More Like This)
+            // in parallel with the addon and TMDB calls instead of waiting until after episodes finish.
+            val earlyEnrichments = if (warmStub.imdbTmdbIdentityTrusted) {
+                val traktSettings = TraktSettingsRepository.uiState.value
+                val isTraktConnected = TraktAuthRepository.uiState.value.mode == TraktConnectionMode.CONNECTED
+                val externalMoreLikeThis = supportsMoreLikeThis(warmStub, type) && (
+                    shouldUseSimklMoreLikeThis(traktSettings.moreLikeThisSource) ||
+                        shouldUseTraktMoreLikeThis(isTraktConnected, traktSettings.moreLikeThisSource)
+                    )
+                val earlyMdb = if (shouldFetchMdbListOnMetaScreen(warmStub, metaLookupId, mdbListSettings)) {
+                    async(Dispatchers.Default) {
+                        withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
+                            runCatching {
+                                MdbListMetadataService.enrichMeta(
+                                    meta = warmStub,
+                                    fallbackItemId = metaLookupId,
+                                    settings = mdbListSettings,
+                                )
+                            }.getOrNull()
+                        }
+                    }
+                } else {
+                    null
+                }
+                val earlyInterests: Deferred<List<ImdbInterest>>? = if (
+                    metaLookupId.split("_").any { it.startsWith("tt", ignoreCase = true) } ||
+                    warmStub.imdbId?.startsWith("tt", ignoreCase = true) == true
+                ) {
+                    async(Dispatchers.Default) {
+                        runCatching { fetchImdbInterests(warmStub, metaLookupId) }.getOrDefault(emptyList())
+                    }
+                } else {
+                    null
+                }
+                val earlyMlt = if (externalMoreLikeThis) {
+                    async(Dispatchers.Default) {
+                        runCatching {
+                            val sourced = applyMoreLikeThisSource(
+                                meta = warmStub,
+                                fallbackItemId = metaLookupId,
+                                fallbackItemType = type,
+                            )
+                            sourced.moreLikeThis to sourced.moreLikeThisSource
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                if (earlyMdb != null || earlyInterests != null || earlyMlt != null) {
+                    EarlyMetaEnrichments(
+                        lookupId = metaLookupId,
+                        mdbList = earlyMdb,
+                        imdbInterests = earlyInterests,
+                        moreLikeThis = earlyMlt,
+                    )
+                } else {
+                    null
                 }
             } else {
                 null
@@ -468,6 +571,33 @@ object MetaDetailsRepository {
                         supplementalMeta = supplementalMeta?.mergeSupplementalMeta(raw) ?: raw
                         continue
                     }
+                    // The addon payload (~30-60ms) arrived before tmdbWarm (~120-250ms) finished:
+                    // immediately kick off TVDB artwork (using raw.tvdbId so it skips TMDB
+                    // /external_ids) and priority-season episode fetches IN PARALLEL with tmdbWarm
+                    // instead of letting them wait behind tmdbWarm.join().
+                    val rawTvdbId = raw.tvdbId?.trim()?.takeIf(String::isNotBlank)
+                    if (tvdbActiveForWarm && rawTvdbId != null) {
+                        launch(Dispatchers.Default) {
+                            withTimeoutOrNull(TVDB_WARM_TIMEOUT_MS) {
+                                runCatching { TvdbImageService.fetchWithKnownTvdbId(rawTvdbId) }
+                            }
+                        }
+                    }
+                    val prioritySeasons = prioritySeasonsFor(raw, metaLookupId)
+                    if (tmdbWarmEnabled && type.isSeriesMetaType() && raw.videos.isNotEmpty()) {
+                        launch(Dispatchers.Default) {
+                            withTimeoutOrNull(TMDB_ENRICH_TIMEOUT_MS) {
+                                runCatching {
+                                    TmdbMetadataService.warmSeasonEpisodes(
+                                        meta = raw,
+                                        fallbackItemId = metaLookupId,
+                                        settings = tmdbSettingsSnapshot,
+                                        episodeSeasons = prioritySeasons,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     // Wait for the in-flight TMDB warm job (if still running) so firstPass hits
                     // enrichmentCache instead of issuing a duplicate concurrent TMDB request.
                     tmdbWarm?.join()
@@ -479,6 +609,7 @@ object MetaDetailsRepository {
                         type = type,
                         mdbListSettings = mdbListSettings,
                         metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                        earlyEnrichments = earlyEnrichments,
                     )
                     return@launch
                 }
@@ -494,6 +625,7 @@ object MetaDetailsRepository {
                     fallbackItemType = type,
                     mdbListSettings = mdbListSettings,
                     metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                    earlyEnrichments = earlyEnrichments,
                 )
                 return@launch
             }
@@ -510,6 +642,7 @@ object MetaDetailsRepository {
                     type = type,
                     mdbListSettings = mdbListSettings,
                     metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                    earlyEnrichments = earlyEnrichments,
                 )
                 return@launch
             }
@@ -593,6 +726,8 @@ object MetaDetailsRepository {
         peek(type, id)?.name?.trim()?.takeIf { it.isNotBlank() }
 
     fun clear() {
+        cancelBackgroundCompletionInternal()
+        seasonCompletions.clear()
         activeRequestKey = null
         cachedMetaByRequestKey.clear()
         previewSeedsByRequestKey.clear()
@@ -1385,11 +1520,14 @@ object MetaDetailsRepository {
         return meta.copy(videos = videos)
     }
     private const val MDBLIST_ENRICH_TIMEOUT_MS = 5_000L
-    private const val FIRST_PASS_HOLD_MS = 300L
-    // Up to this many seasons are all decorated before the page completes; more and the page waits
-    // only for the season it opens on (prioritySeasonsFor).
-    private const val ALL_SEASONS_AT_ONCE_MAX = 4
+    private const val FIRST_PASS_HOLD_MS = 450L
+    // Only single-season shows decorate everything on the critical path; any multi-season show
+    // (including shows with Season 0 Specials) decorates only its opening season(s) first and
+    // fills the rest in the background so slow/large extra seasons never trip FIRST_PASS_HOLD_MS
+    // and swap episode thumbnails after paint.
+    private const val ALL_SEASONS_AT_ONCE_MAX = 1
     private const val IMDB_INTERESTS_TIMEOUT_MS = 6_000L
+    private const val IMDB_INTERESTS_INLINE_WAIT_MS = 40L
     private const val LOGO_FALLBACK_TIMEOUT_MS = 5_000L
 
     /**
@@ -1764,13 +1902,14 @@ object MetaDetailsRepository {
         type: String,
         mdbListSettings: com.nuvio.app.features.mdblist.MdbListSettings,
         metaScreenSettingsFingerprint: String,
+        earlyEnrichments: EarlyMetaEnrichments? = null,
     ) {
         val firstPass = withContext(Dispatchers.Default) {
             val quick = decorateAddonMeta(
                 parsed = raw,
                 id = metaLookupId,
                 includeMdbList = false,
-                trailerScope = TmdbMetadataService.TrailerScope.SingleSeason(preferredTrailerSeason(metaLookupId)),
+                trailerScope = TmdbMetadataService.TrailerScope.ShowOnly,
                 includeEpisodes = false,
                 repairAirTimes = false,
             ).mergeSupplementalMeta(supplementalMeta)
@@ -1784,6 +1923,25 @@ object MetaDetailsRepository {
                 artworkOnly = true,
             )
         }
+        // Movies (and any record without episodes) have no episode decoration or air-time repair,
+        // and TmdbMetadataService normalizes their trailer scope, so firstPass IS the full record.
+        if (raw.videos.isEmpty()) {
+            if (activeRequestKey == requestKey) {
+                log.d { "Decorated page shown for $requestKey; ratings and rows continue" }
+                _uiState.value = MetaDetailsUiState(isLoading = true, meta = firstPass.withUnreleasedFilter())
+            }
+            publishLoadedMeta(
+                requestKey = requestKey,
+                meta = firstPass,
+                fallbackItemId = metaLookupId,
+                fallbackItemType = type,
+                mdbListSettings = mdbListSettings,
+                metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                artworkResolved = firstPass,
+                earlyEnrichments = earlyEnrichments,
+            )
+            return
+        }
         // A long show decorates the season the page opens on now and the rest after it is shown:
         // every season is two TMDB requests (episodes, trailers), and waiting for all of them held a
         // 20-season page for ~2.5 s (2026-10-19, Law & Order).
@@ -1795,11 +1953,10 @@ object MetaDetailsRepository {
                     parsed = raw,
                     id = metaLookupId,
                     includeMdbList = false,
-                    trailerScope = if (prioritySeasons != null) {
-                        TmdbMetadataService.TrailerScope.SingleSeason(preferredTrailerSeason(metaLookupId))
-                    } else {
-                        TmdbMetadataService.TrailerScope.AllSeasons
-                    },
+                    // Show-level videos already arrived on `tv/{id}`; per-season trailer calls
+                    // run in the background right after the page opens so 1-4 season shows never
+                    // hold their episodes behind `/season/{S}/videos`.
+                    trailerScope = TmdbMetadataService.TrailerScope.ShowOnly,
                     episodeSeasons = prioritySeasons,
                 ).mergeSupplementalMeta(supplementalMeta)
             }
@@ -1812,18 +1969,9 @@ object MetaDetailsRepository {
             val inTime = withTimeoutOrNull(FIRST_PASS_HOLD_MS) { fullDecoration.await() }
             if (activeRequestKey == requestKey) {
                 val shown = if (inTime != null) {
-                    // Artwork resolved from the same inputs as the first pass, so from its caches.
-                    withContext(Dispatchers.Default) {
-                        enrichForMetaScreen(
-                            requestKey = requestKey,
-                            meta = inTime,
-                            fallbackItemId = metaLookupId,
-                            fallbackItemType = type,
-                            settings = mdbListSettings,
-                            settingsFingerprint = metaScreenSettingsFingerprint,
-                            artworkOnly = true,
-                        )
-                    }
+                    // Reuse firstPass's resolved artwork (TVDB/Metahub/fallback logo) so we don't
+                    // re-run artwork resolution or duplicate the logo log for the same record.
+                    inTime.copy(background = firstPass.background, logo = firstPass.logo)
                 } else {
                     firstPass
                 }
@@ -1847,7 +1995,8 @@ object MetaDetailsRepository {
             fallbackItemType = type,
             mdbListSettings = mdbListSettings,
             metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
-            artworkResolved = shownFull,
+            artworkResolved = shownFull ?: full.copy(background = firstPass.background, logo = firstPass.logo),
+            earlyEnrichments = earlyEnrichments,
         )
         if (prioritySeasons != null) {
             seasonCompletions[requestKey] = SeasonCompletion(
@@ -1856,8 +2005,81 @@ object MetaDetailsRepository {
                 metaLookupId = metaLookupId,
                 decorated = prioritySeasons.toMutableSet(),
             )
-            scope.launch { completeRemainingSeasons(requestKey, raw, supplementalMeta, metaLookupId) }
+            if (activeRequestKey == requestKey) {
+                startBackgroundCompletion(requestKey) {
+                    completeRemainingSeasons(requestKey, raw, supplementalMeta, metaLookupId)
+                }
+            }
+        } else if (type.isSeriesMetaType() && activeRequestKey == requestKey) {
+            // Episodes for a single-season show are already decorated; fetch per-season trailers
+            // in the background (reusing the cached base TMDB enrichment) and patch them in.
+            startBackgroundCompletion(requestKey) {
+                completeSeriesTrailers(requestKey, raw, supplementalMeta, metaLookupId)
+            }
         }
+    }
+
+    /** Stops background season/trailer completion for [type]/[id] once the user leaves its page. */
+    fun cancelBackgroundCompletion(type: String, id: String) {
+        cancelBackgroundCompletionInternal(onlyForKey = "$type:$id")
+    }
+
+    private fun cancelBackgroundCompletionInternal(onlyForKey: String? = null) {
+        if (onlyForKey != null && backgroundCompletionKey != onlyForKey) return
+        backgroundCompletionJob?.cancel()
+        backgroundCompletionJob = null
+        backgroundCompletionKey = null
+    }
+
+    private fun startBackgroundCompletion(requestKey: String, block: suspend () -> Unit) {
+        cancelBackgroundCompletionInternal()
+        backgroundCompletionKey = requestKey
+        backgroundCompletionJob = scope.launch {
+            try {
+                block()
+            } finally {
+                if (backgroundCompletionKey == requestKey) {
+                    backgroundCompletionJob = null
+                    backgroundCompletionKey = null
+                }
+            }
+        }
+    }
+
+    private fun resumePendingSeasonCompletion(requestKey: String) {
+        val pending = seasonCompletions[requestKey] ?: return
+        if (backgroundCompletionKey == requestKey && backgroundCompletionJob?.isActive == true) return
+        startBackgroundCompletion(requestKey) {
+            completeRemainingSeasons(requestKey, pending.raw, pending.supplementalMeta, pending.metaLookupId)
+        }
+    }
+
+    private suspend fun completeSeriesTrailers(
+        requestKey: String,
+        raw: MetaDetails,
+        supplementalMeta: MetaDetails?,
+        metaLookupId: String,
+    ) {
+        val withAllTrailers = runCatching {
+            withContext(Dispatchers.Default + com.nuvio.app.features.tmdb.TmdbBackgroundLane) {
+                decorateAddonMeta(
+                    parsed = raw,
+                    id = metaLookupId,
+                    includeMdbList = false,
+                    trailerScope = TmdbMetadataService.TrailerScope.AllSeasons,
+                    includeEpisodes = false,
+                    repairAirTimes = false,
+                ).mergeSupplementalMeta(supplementalMeta)
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            log.w { "Season trailers for $requestKey not decorated: ${error.message}" }
+        }.getOrNull() ?: return
+        if (withAllTrailers.trailers.isEmpty()) return
+        patchShownMeta(requestKey) { meta ->
+            if (meta.trailers == withAllTrailers.trailers) meta else meta.copy(trailers = withAllTrailers.trailers)
+        }
+        log.d { "Season trailers decorated for $requestKey" }
     }
 
     /** What a long show's page needs to decorate one more season before the background pass lands. */
@@ -1870,6 +2092,8 @@ object MetaDetailsRepository {
 
     // Main-thread only (the repository scope and the screen's effects).
     private val seasonCompletions = HashMap<String, SeasonCompletion>()
+    private var backgroundCompletionKey: String? = null
+    private var backgroundCompletionJob: kotlinx.coroutines.Job? = null
 
     /**
      * The user picked [season] on a long show's page before the background pass decorated it: fetch
@@ -1925,12 +2149,13 @@ object MetaDetailsRepository {
     private fun prioritySeasonsFor(raw: MetaDetails, id: String): Set<Int>? {
         val seasons = raw.videos.mapNotNull { it.season }.distinct()
         if (seasons.size <= ALL_SEASONS_AT_ONCE_MAX) return null
+        val defaultOpeningSeason = seasons.filter { it > 0 }.minOrNull() ?: seasons.min()
         val watched = preferredTrailerSeason(id)
         return if (watched != null) {
             setOf(watched, watched + 1).filterTo(mutableSetOf()) { it in seasons }
-                .ifEmpty { null }
+                .ifEmpty { setOf(defaultOpeningSeason) }
         } else {
-            setOf(seasons.filter { it > 0 }.minOrNull() ?: seasons.min())
+            setOf(defaultOpeningSeason)
         }
     }
 
@@ -1973,6 +2198,7 @@ object MetaDetailsRepository {
         metaScreenSettingsFingerprint: String,
         /** [meta] already through the artwork-only pass (the progressive load's shown page). */
         artworkResolved: MetaDetails? = null,
+        earlyEnrichments: EarlyMetaEnrichments? = null,
     ) {
         // The cache's base record is what a revisit, or a skipped full pass, shows first, so it
         // carries the page's final artwork (TVDB, Metahub) rather than the addon/TMDB backdrop and
@@ -2010,6 +2236,8 @@ object MetaDetailsRepository {
                 fallbackItemType = fallbackItemType,
                 settings = mdbListSettings,
                 settingsFingerprint = metaScreenSettingsFingerprint,
+                artworkResolved = base,
+                earlyEnrichments = earlyEnrichments,
             )
         }
         cachedMetaByRequestKey[requestKey] = cachedEntry.copy(
@@ -2046,119 +2274,186 @@ object MetaDetailsRepository {
          * and leave the cache to the final pass.
          */
         artworkOnly: Boolean = false,
+        /** Pre-resolved backdrop/logo from the artwork-only pass so the final pass skips re-running TVDB/Metahub. */
+        artworkResolved: MetaDetails? = null,
+        /** Secondary lookups kicked off in parallel at the start of [load]. */
+        earlyEnrichments: EarlyMetaEnrichments? = null,
     ): MetaDetails {
-        val mdbListEnrichedMeta = if (artworkOnly) meta else coroutineScope {
-            // The IMDb sub-genre lookup rides alongside MDBList rather than after it: both are
-            // hover-only data the page can open without, and neither waits on the other.
-            val interests = async { fetchImdbInterests(meta, fallbackItemId) }
-            val mdbEnriched = withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
-                MdbListMetadataService.enrichMeta(
-                    meta = meta,
-                    fallbackItemId = fallbackItemId,
-                    settings = settings,
-                )
-            } ?: meta
-            mdbEnriched.copy(imdbInterests = interests.await().ifEmpty { mdbEnriched.imdbInterests })
-        }
+        val canReuseEarly = earlyEnrichments != null &&
+            meta.imdbTmdbIdentityTrusted &&
+            (meta.imdbId.isNullOrBlank() || meta.imdbId.equals(earlyEnrichments.lookupId, ignoreCase = true)) &&
+            (meta.id == earlyEnrichments.lookupId || fallbackItemId == earlyEnrichments.lookupId)
+
         val moreLikeThisEnrichedMeta = if (artworkOnly) {
-            mdbListEnrichedMeta
+            meta
         } else {
-            applyMoreLikeThisSource(
-                meta = mdbListEnrichedMeta,
-                fallbackItemId = fallbackItemId,
-                fallbackItemType = fallbackItemType,
+            // Launch hover-only IMDb interests independently so a slow IMDb GraphQL call (~450ms-6s)
+            // never blocks MDBList ratings or the More Like This rail from appearing.
+            val interestsDeferred = if (canReuseEarly && earlyEnrichments.imdbInterests != null) {
+                earlyEnrichments.imdbInterests
+            } else {
+                scope.async(Dispatchers.Default) { fetchImdbInterests(meta, fallbackItemId) }
+            }
+            val (mdbEnriched, mltMeta) = coroutineScope {
+                val mdbDeferred = async {
+                    val reused = if (canReuseEarly) earlyEnrichments.mdbList?.await() else null
+                    if (reused != null) {
+                        meta.copy(
+                            externalRatings = reused.externalRatings,
+                            mdblistKeywords = reused.mdblistKeywords,
+                        )
+                    } else {
+                        withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
+                            MdbListMetadataService.enrichMeta(
+                                meta = meta,
+                                fallbackItemId = fallbackItemId,
+                                settings = settings,
+                            )
+                        } ?: meta
+                    }
+                }
+                val mltDeferred = async {
+                    val reused = if (canReuseEarly) earlyEnrichments.moreLikeThis?.await() else null
+                    if (reused != null) {
+                        meta.copy(
+                            moreLikeThis = reused.first,
+                            moreLikeThisSource = reused.second,
+                        )
+                    } else {
+                        applyMoreLikeThisSource(
+                            meta = meta,
+                            fallbackItemId = fallbackItemId,
+                            fallbackItemType = fallbackItemType,
+                        )
+                    }
+                }
+                mdbDeferred.await() to mltDeferred.await()
+            }
+            val readyInterests = if (interestsDeferred.isCompleted) {
+                runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
+            } else {
+                // Give IMDb interests a tiny grace window if it is about to land; otherwise publish
+                // ratings and More Like This immediately and patch the hover tags when they arrive.
+                val quick = withTimeoutOrNull(IMDB_INTERESTS_INLINE_WAIT_MS) {
+                    runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
+                }
+                if (quick == null) {
+                    scope.launch(Dispatchers.Default) {
+                        val late = runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
+                        if (late.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                patchShownMeta(requestKey) { shown ->
+                                    if (shown.imdbInterests.isNotEmpty()) shown else shown.copy(imdbInterests = late)
+                                }
+                            }
+                        }
+                    }
+                }
+                quick.orEmpty()
+            }
+            mdbEnriched.copy(
+                imdbInterests = readyInterests.ifEmpty { mdbEnriched.imdbInterests },
+                moreLikeThis = mltMeta.moreLikeThis,
+                moreLikeThisSource = mltMeta.moreLikeThisSource,
             )
         }
 
-        // Apply TVDB and explicit Metahub fallbacks directly so that the Details screen
-        // prioritizes them over TMDB images in exactly the same way fetchLightweightMeta does.
-        val externalId = fallbackItemId.split("_").firstOrNull { it.startsWith("tt", ignoreCase = true) } ?: fallbackItemId
-        val imdbId = if (meta.imdbTmdbIdentityTrusted && externalId.startsWith("tt")) externalId else null
+        val enrichedMeta = if (artworkResolved != null && !artworkOnly) {
+            moreLikeThisEnrichedMeta.copy(
+                background = artworkResolved.background,
+                logo = artworkResolved.logo,
+            )
+        } else {
+            // Apply TVDB and explicit Metahub fallbacks directly so that the Details screen
+            // prioritizes them over TMDB images in exactly the same way fetchLightweightMeta does.
+            val externalId = fallbackItemId.split("_").firstOrNull { it.startsWith("tt", ignoreCase = true) } ?: fallbackItemId
+            val imdbId = if (meta.imdbTmdbIdentityTrusted && externalId.startsWith("tt")) externalId else null
 
-        val heroImageSource = TmdbSettingsRepository.snapshot().heroImageSource
-        val isTvType = fallbackItemType.equals("series", ignoreCase = true) || fallbackItemType.equals("anime", ignoreCase = true)
-        val tvdbApiKeyPresent = TvdbSettingsRepository.snapshot().hasApiKey
-        val tvdbActiveForType = heroImageSource == HeroImageSource.TmdbMoviesTvdbShows && isTvType && tvdbApiKeyPresent
+            val heroImageSource = TmdbSettingsRepository.snapshot().heroImageSource
+            val isTvType = fallbackItemType.equals("series", ignoreCase = true) || fallbackItemType.equals("anime", ignoreCase = true)
+            val tvdbApiKeyPresent = TvdbSettingsRepository.snapshot().hasApiKey
+            val tvdbActiveForType = heroImageSource == HeroImageSource.TmdbMoviesTvdbShows && isTvType && tvdbApiKeyPresent
 
-        val tvdbResult = if (tvdbActiveForType) {
-            coroutineScope {
-                val knownTvdbId = meta.tvdbId?.trim()?.takeIf(String::isNotBlank)
-                val images = runCatching {
-                    if (knownTvdbId != null) TvdbImageService.fetchWithKnownTvdbId(knownTvdbId)
-                    else if (meta.imdbTmdbIdentityTrusted) TvdbImageService.fetch(fallbackItemType, externalId)
-                    else null
-                }.getOrNull()
-                images?.let { imgs ->
-                    MetaDetails(
-                        id = meta.id, type = meta.type, name = meta.name,
-                        background = imgs.backdrop,
-                        logo = imgs.logo,
-                    )
+            val tvdbResult = if (tvdbActiveForType) {
+                coroutineScope {
+                    val knownTvdbId = meta.tvdbId?.trim()?.takeIf(String::isNotBlank)
+                    val images = runCatching {
+                        if (knownTvdbId != null) TvdbImageService.fetchWithKnownTvdbId(knownTvdbId)
+                        else if (meta.imdbTmdbIdentityTrusted) TvdbImageService.fetch(fallbackItemType, externalId)
+                        else null
+                    }.getOrNull()
+                    images?.let { imgs ->
+                        MetaDetails(
+                            id = meta.id, type = meta.type, name = meta.name,
+                            background = imgs.backdrop,
+                            logo = imgs.logo,
+                        )
+                    }
+                }
+            } else null
+
+            val tvdbMissingAnyImage = tvdbResult?.background == null || tvdbResult?.logo == null
+
+            var explicitMetahubLogo: String? = null
+            var explicitMetahubBackground: String? = null
+            if (imdbId != null && tvdbMissingAnyImage) {
+                coroutineScope {
+                    val logoDeferred = if (tvdbResult?.logo == null) async { MetahubService.getValidLogoUrl(imdbId) } else null
+                    val bgDeferred = if (tvdbResult?.background == null) async { MetahubService.getValidBackgroundUrl(imdbId) } else null
+                    explicitMetahubLogo = logoDeferred?.await()
+                    explicitMetahubBackground = bgDeferred?.await()
                 }
             }
-        } else null
 
-        val tvdbMissingAnyImage = tvdbResult?.background == null || tvdbResult?.logo == null
+            // TMDB/addon (already merged into the enriched meta) before metahub, whose logos ignore
+            // language; see the lightweight path.
+            val enrichedLogo = moreLikeThisEnrichedMeta.logo?.takeIf { it.isNotBlank() }
+            val resolvedLogo = (
+                tvdbResult?.logo
+                    ?: enrichedLogo?.takeUnless(::isMetahubUrl)
+                    ?: explicitMetahubLogo
+                    ?: enrichedLogo
+                )?.takeIf { it.isNotBlank() }
 
-        var explicitMetahubLogo: String? = null
-        var explicitMetahubBackground: String? = null
-        if (imdbId != null && tvdbMissingAnyImage) {
-            coroutineScope {
-                val logoDeferred = if (tvdbResult?.logo == null) async { MetahubService.getValidLogoUrl(imdbId) } else null
-                val bgDeferred = if (tvdbResult?.background == null) async { MetahubService.getValidBackgroundUrl(imdbId) } else null
-                explicitMetahubLogo = logoDeferred?.await()
-                explicitMetahubBackground = bgDeferred?.await()
+            // Every source above can come up empty for reasons unrelated to the title actually lacking
+            // artwork: TMDB enrichment dropped by its 5s timeout or by the artwork toggle, or an addon
+            // that carried the logo but no episode list — mergeSupplementalMeta keeps only its trailers
+            // and links, so its images are discarded. The home hero resolves logos through
+            // fetchLightweightMeta and hits none of those, which is why a details page can show the
+            // title while the hero for the same item shows a logo. Reuse what that path already found
+            // rather than declaring the item logo-less. Its result is cached per id (and the home hero
+            // normally warmed it with these exact arguments), so this is usually a map read.
+            val fallbackLogo = if (resolvedLogo == null) {
+                runCatching {
+                    withTimeoutOrNull(LOGO_FALLBACK_TIMEOUT_MS) {
+                        fetchLightweightMeta(
+                            type = fallbackItemType,
+                            id = fallbackItemId,
+                            preferTmdbImages = true,
+                        )
+                    }?.logo?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+            } else {
+                null
             }
-        }
 
-        // TMDB/addon (already merged into the enriched meta) before metahub, whose logos ignore
-        // language; see the lightweight path.
-        val enrichedLogo = moreLikeThisEnrichedMeta.logo?.takeIf { it.isNotBlank() }
-        val resolvedLogo = (
-            tvdbResult?.logo
-                ?: enrichedLogo?.takeUnless(::isMetahubUrl)
-                ?: explicitMetahubLogo
-                ?: enrichedLogo
-            )?.takeIf { it.isNotBlank() }
-
-        // Every source above can come up empty for reasons unrelated to the title actually lacking
-        // artwork: TMDB enrichment dropped by its 5s timeout or by the artwork toggle, or an addon
-        // that carried the logo but no episode list — mergeSupplementalMeta keeps only its trailers
-        // and links, so its images are discarded. The home hero resolves logos through
-        // fetchLightweightMeta and hits none of those, which is why a details page can show the
-        // title while the hero for the same item shows a logo. Reuse what that path already found
-        // rather than declaring the item logo-less. Its result is cached per id (and the home hero
-        // normally warmed it with these exact arguments), so this is usually a map read.
-        val fallbackLogo = if (resolvedLogo == null) {
-            runCatching {
-                withTimeoutOrNull(LOGO_FALLBACK_TIMEOUT_MS) {
-                    fetchLightweightMeta(
-                        type = fallbackItemType,
-                        id = fallbackItemId,
-                        preferTmdbImages = true,
-                    )
-                }?.logo?.takeIf { it.isNotBlank() }
-            }.getOrNull()
-        } else {
-            null
-        }
-
-        val finalLogo = resolvedLogo ?: fallbackLogo
-        log.d {
-            val source = when {
-                tvdbResult?.logo != null -> "tvdb"
-                resolvedLogo != null && resolvedLogo == explicitMetahubLogo -> "metahub"
-                resolvedLogo != null -> "addon/tmdb"
-                fallbackLogo != null -> "lightweight-fallback"
-                else -> "none"
+            val finalLogo = resolvedLogo ?: fallbackLogo
+            log.d {
+                val source = when {
+                    tvdbResult?.logo != null -> "tvdb"
+                    resolvedLogo != null && resolvedLogo == explicitMetahubLogo -> "metahub"
+                    resolvedLogo != null -> "addon/tmdb"
+                    fallbackLogo != null -> "lightweight-fallback"
+                    else -> "none"
+                }
+                "Detail logo for $fallbackItemId: source=$source url=${finalLogo?.substringBefore('?')?.take(500)}"
             }
-            "Detail logo for $fallbackItemId: source=$source url=${finalLogo?.substringBefore('?')?.take(500)}"
-        }
 
-        val enrichedMeta = moreLikeThisEnrichedMeta.copy(
-            background = tvdbResult?.background ?: meta.background ?: explicitMetahubBackground ?: moreLikeThisEnrichedMeta.background,
-            logo = finalLogo,
-        )
+            moreLikeThisEnrichedMeta.copy(
+                background = tvdbResult?.background ?: meta.background ?: explicitMetahubBackground ?: moreLikeThisEnrichedMeta.background,
+                logo = finalLogo,
+            )
+        }
 
         if (artworkOnly) return enrichedMeta
 
@@ -2431,3 +2726,11 @@ private const val LIGHTWEIGHT_MERGE_VERSION = 3
 
 /** TVDB answered the details warm-up; [images] is null when the show is not on TVDB. */
 private class TvdbWarmAnswer(val images: TvdbImageService.TvdbImages?)
+
+/** Secondary details enrichments launched in parallel with the addon + TMDB fetch in [MetaDetailsRepository.load]. */
+private class EarlyMetaEnrichments(
+    val lookupId: String,
+    val mdbList: Deferred<MetaDetails?>?,
+    val imdbInterests: Deferred<List<ImdbInterest>>?,
+    val moreLikeThis: Deferred<Pair<List<MetaPreview>, MoreLikeThisSource?>?>?,
+)
