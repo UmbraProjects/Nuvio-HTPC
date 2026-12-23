@@ -71,7 +71,12 @@ object TmdbMetadataService {
     private val enrichmentFetchLocks = mutableMapOf<String, Mutex>()
     private val enrichmentLocksMutex = Mutex()
     private suspend fun enrichmentFetchLock(key: String): Mutex =
-        enrichmentLocksMutex.withLock { enrichmentFetchLocks.getOrPut(key) { Mutex() } }
+        enrichmentLocksMutex.withLock {
+            if (enrichmentFetchLocks.size > 256) {
+                enrichmentFetchLocks.entries.removeAll { (k, mutex) -> k != key && !mutex.isLocked }
+            }
+            enrichmentFetchLocks.getOrPut(key) { Mutex() }
+        }
     private val primaryVideosCache = boundedConcurrentLruMap<String, List<TmdbVideoResult>>(120)
     private val seasonVideosCache = boundedConcurrentLruMap<String, List<TmdbVideoResult>>(240)
     /**
@@ -1639,7 +1644,16 @@ object TmdbMetadataService {
         // trailers at all, so it is its own key - but any full record answers a card request.
         val keyPrefix = "$tmdbId:$mediaType:$normalizedLanguage:"
         val cacheKey = keyPrefix + if (depth == EnrichmentDepth.Card) "card" else effectiveTrailerScope.cacheTag
-        enrichmentCache[cacheKey]?.let { return@withContext it }
+        val full = depth == EnrichmentDepth.Full
+        val wantMoreLikeThis = full && settings.useMoreLikeThis && (mediaType == "movie" || mediaType == "tv")
+        val wantTrailers = full && settings.useTrailers && (mediaType == "movie" || mediaType == "tv")
+        val wantCollections = full && settings.useCollections
+        fun TmdbEnrichment.satisfiesOptionalSections(): Boolean =
+            (!wantMoreLikeThis || moreLikeThisFetched) &&
+                (!wantCollections || collectionFetched) &&
+                (!wantTrailers || trailersFetched)
+
+        enrichmentCache[cacheKey]?.takeIf { !full || it.satisfiesOptionalSections() }?.let { return@withContext it }
         if (depth == EnrichmentDepth.Card) {
             (fullEnrichmentByPrefix[keyPrefix] ?: enrichmentCache[keyPrefix + "all"] ?: enrichmentCache[keyPrefix + "s1"])
                 ?.let { return@withContext it }
@@ -1652,15 +1666,12 @@ object TmdbMetadataService {
         }
 
         val numericId = tmdbId.toIntOrNull() ?: return@withContext null
-        val full = depth == EnrichmentDepth.Full
-        val wantMoreLikeThis = full && settings.useMoreLikeThis && (mediaType == "movie" || mediaType == "tv")
-        val wantTrailers = full && settings.useTrailers && (mediaType == "movie" || mediaType == "tv")
 
         // Single-flight per title + depth so concurrent warm/hero/full callers share one TMDB
         // details trip instead of racing and duplicating the payload.
         val lockKey = keyPrefix + if (full) "full" else "card"
         enrichmentFetchLock(lockKey).withLock {
-            enrichmentCache[cacheKey]?.let { return@withLock it }
+            enrichmentCache[cacheKey]?.takeIf { !full || it.satisfiesOptionalSections() }?.let { return@withLock it }
             if (!full) {
                 (fullEnrichmentByPrefix[keyPrefix] ?: enrichmentCache[keyPrefix + "all"] ?: enrichmentCache[keyPrefix + "s1"])
                     ?.let { return@withLock it }
@@ -1668,7 +1679,7 @@ object TmdbMetadataService {
                 // Already fetched full details under another trailer scope (e.g. tmdbWarm's
                 // ShowOnly/SingleSeason followed by AllSeasons): reuse all base data and only
                 // expand season trailers when the requested scope needs them.
-                fullEnrichmentByPrefix[keyPrefix]?.let { existing ->
+                fullEnrichmentByPrefix[keyPrefix]?.takeIf { it.satisfiesOptionalSections() }?.let { existing ->
                     val needsMoreTrailers = wantTrailers &&
                         mediaType == "tv" &&
                         effectiveTrailerScope !is TrailerScope.ShowOnly &&
@@ -1894,6 +1905,9 @@ object TmdbMetadataService {
                 trailers = trailers,
                 keywords = details.keywords?.names().orEmpty(),
                 numberOfSeasons = details.numberOfSeasons,
+                moreLikeThisFetched = wantMoreLikeThis,
+                collectionFetched = wantCollections,
+                trailersFetched = wantTrailers,
             )
 
             if (!enrichment.hasContent()) return@withLock null
@@ -1901,7 +1915,7 @@ object TmdbMetadataService {
             if (full) {
                 fullEnrichmentByPrefix[keyPrefix] = enrichment
                 // A 1-season show's SingleSeason(1) result is already the AllSeasons result.
-                if (mediaType == "tv" && (details.numberOfSeasons ?: 0) <= 1 && effectiveTrailerScope is TrailerScope.SingleSeason) {
+                if (mediaType == "tv" && details.numberOfSeasons == 1 && effectiveTrailerScope is TrailerScope.SingleSeason) {
                     enrichmentCache[keyPrefix + "all"] = enrichment
                 }
             }
@@ -2080,10 +2094,11 @@ object TmdbMetadataService {
                     .filter { (it.totalEpisodeCount ?: 0) >= needed && (it.order ?: 999) < 30 && it.id != null }
                     .map { SameCastLead(it.id!!, it.name.orEmpty(), it.roles.mapNotNull { role -> role.character }) }
             } else {
-                fetch<TmdbSameCastMovieCredits>(
+                val credits = fetch<TmdbSameCastMovieCredits>(
                     endpoint = "movie/$tmdbId/credits",
                     query = mapOf("language" to language),
-                )?.cast.orEmpty()
+                ) ?: return@withContext emptyList()
+                credits.cast
                     .filter { (it.order ?: 99) < SAME_CAST_MOVIE_BILLING && it.id != null }
                     .map { SameCastLead(it.id!!, it.name.orEmpty(), listOfNotNull(it.character)) }
             }.take(SAME_CAST_PEOPLE).also { sameCastLeadsCache[cacheKey] = it }
@@ -2404,6 +2419,7 @@ object TmdbMetadataService {
             )
         }
 
+        var resolvedSeasonCount: Int? = null
         if (mediaType == "tv" && scope !is TrailerScope.ShowOnly) {
             // The enrichment's own details call already carries the season count; re-fetching the
             // show's details just for it was one extra request per show.
@@ -2413,6 +2429,7 @@ object TmdbMetadataService {
                     query = mapOf("language" to language),
                 )?.numberOfSeasons ?: 0
                 ).coerceAtLeast(0)
+            resolvedSeasonCount = seasonCount
             val wantedSeasons = trailerSeasonsFor(scope, seasonCount)
             if (seasonCount > 0 && wantedSeasons.isNotEmpty()) {
                 val seasonVideos = coroutineScope {
@@ -2488,7 +2505,7 @@ object TmdbMetadataService {
 
         val result = sortedCategories.flatMap { byCategory[it].orEmpty() }
         trailerCache[cacheKey] = result
-        if (mediaType == "tv" && scope is TrailerScope.SingleSeason && (knownSeasonCount ?: 0) <= 1) {
+        if (mediaType == "tv" && scope is TrailerScope.SingleSeason && resolvedSeasonCount == 1) {
             trailerCache[trailerCacheKey(tmdbId, mediaType, language, TrailerScope.AllSeasons)] = result
         }
         return result
@@ -2535,6 +2552,9 @@ internal data class TmdbEnrichment(
     val trailers: List<MetaTrailer> = emptyList(),
     val keywords: List<String> = emptyList(),
     val numberOfSeasons: Int? = null,
+    val moreLikeThisFetched: Boolean = false,
+    val collectionFetched: Boolean = false,
+    val trailersFetched: Boolean = false,
 ) {
     fun hasContent(): Boolean =
         localizedTitle != null ||

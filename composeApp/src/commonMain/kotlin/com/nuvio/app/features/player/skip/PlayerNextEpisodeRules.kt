@@ -49,6 +49,7 @@ object PlayerNextEpisodeRules {
         currentVideoId: String? = null,
         parentMetaId: String? = null,
         isSkipped: ((MetaVideo) -> Boolean)? = null,
+        todayIsoDate: String = CurrentDateProvider.todayIsoDate(),
     ): MetaVideo? {
         val next = resolveNextEpisode(videos, currentSeason, currentEpisode, currentVideoId, parentMetaId)
             ?: return null
@@ -68,7 +69,7 @@ object PlayerNextEpisodeRules {
             .filter { candidate -> current.seasonNumber <= 0 || candidate.seasonNumber > 0 }
             .map { it.video }
             .firstOrNull { video -> !isSkipped(video) }
-            ?.takeIf { hasEpisodeAired(video = it, allVideos = videos) }
+            ?.takeIf { hasEpisodeAired(video = it, allVideos = videos, todayIsoDate = todayIsoDate) }
             ?: next
     }
 

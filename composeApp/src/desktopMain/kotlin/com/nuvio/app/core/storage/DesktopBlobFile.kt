@@ -75,7 +75,7 @@ internal class DesktopBlobFile(
             ReadOnlyFiles.deleteIfExists(temp)
             throw error
         }
-        ReadOnlyFiles.retryClearing(target) {
+        ReadOnlyFiles.retryClearing(target, temp) {
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: AtomicMoveNotSupportedException) {

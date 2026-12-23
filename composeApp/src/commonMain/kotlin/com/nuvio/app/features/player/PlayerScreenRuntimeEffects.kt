@@ -1823,7 +1823,7 @@ private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
                 released = nextVideo.released,
                 hasAired = nextHasAired,
                 unairedMessage = if (!nextHasAired) {
-                    "$airsPrefix ${nextVideo.released ?: tbaLabel}"
+                    "$airsPrefix ${nextVideo.released?.trim()?.takeIf { it.isNotEmpty() } ?: tbaLabel}"
                 } else null,
             )
         } else null
@@ -2405,6 +2405,7 @@ internal fun resolveAutoPlayEpisode(
             currentVideoId = currentVideoId,
             parentMetaId = parentMetaId,
             isSkipped = isSkipped,
+            todayIsoDate = todayIsoDate,
         )
     }
 

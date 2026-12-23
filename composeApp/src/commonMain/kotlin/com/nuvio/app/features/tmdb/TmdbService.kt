@@ -21,7 +21,9 @@ object TmdbService {
     private val json = Json { ignoreUnknownKeys = true }
     private val imdbToTmdbCache = linkedMapOf<String, String>()
     private val tmdbToImdbCache = linkedMapOf<String, String>()
-    private val tmdbToTvdbCache = linkedMapOf<String, Int>()
+    private val tmdbToTvdbCache = object : LinkedHashMap<String, Int>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean = size > 2_000
+    }
 
     /**
      * External-id lookups that came back with nothing, keyed as their positive cache would be.
@@ -569,6 +571,10 @@ object TmdbService {
         val cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
         val cleanTvdb = tvdbId?.takeIf { it > 0 }
         if (cleanImdb == null && cleanTvdb == null) return
+        // Always hydrate before mutating tmdbToImdbCache and scheduling a full-map disk write,
+        // otherwise an early TMDB enrichment would overwrite the persisted disk cache with only
+        // the few entries learned so far.
+        if (cleanImdb != null) hydrateExternalIdCache()
         val learnedImdb = cacheMutex.withLock {
             if (cleanTvdb != null) {
                 tmdbToTvdbCache["$tmdbId:$normalizedType"] = cleanTvdb

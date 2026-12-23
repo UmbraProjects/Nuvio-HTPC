@@ -258,6 +258,9 @@ object MetaDetailsRepository {
         if (backgroundCompletionKey != requestKey) {
             cancelBackgroundCompletionInternal()
         }
+        if (activeLoadKey != requestKey) {
+            cancelActiveLoadJob()
+        }
 
         // A media server's own title (a server: id): its details come from the server itself.
         com.nuvio.app.features.servers.ServerItemRef.parse(id)?.let { ref ->
@@ -309,8 +312,10 @@ object MetaDetailsRepository {
                 meta = cachedBaseMeta.withUnreleasedFilter(),
             )
 
-            scope.launch {
-                val enrichedMeta = withContext(Dispatchers.Default) {
+            cancelActiveLoadJob()
+            activeLoadKey = requestKey
+            activeLoadJob = scope.launch {
+                val enrichResult = withContext(Dispatchers.Default) {
                     enrichForMetaScreen(
                         requestKey = requestKey,
                         meta = cachedBaseMeta,
@@ -320,8 +325,21 @@ object MetaDetailsRepository {
                         settingsFingerprint = metaScreenSettingsFingerprint,
                     )
                 }
-                _uiState.value = MetaDetailsUiState(meta = enrichedMeta.withUnreleasedFilter())
-                activeRequestKey = requestKey
+                val enrichedMeta = enrichResult.meta
+                cachedMetaByRequestKey[requestKey] = cachedMetaByRequestKey[requestKey]
+                    ?.copy(
+                        metaScreenMeta = enrichedMeta,
+                        metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                    )
+                    ?: CachedMetaEntry(
+                        baseMeta = cachedBaseMeta,
+                        metaScreenMeta = enrichedMeta,
+                        metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
+                    )
+                if (activeRequestKey == requestKey) {
+                    _uiState.value = MetaDetailsUiState(meta = enrichedMeta.withUnreleasedFilter())
+                }
+                attachPendingInterests(requestKey, enrichResult.pendingInterests)
             }
             return
         }
@@ -347,7 +365,9 @@ object MetaDetailsRepository {
             isSeed = seedMeta != null,
         )
 
-        scope.launch {
+        cancelActiveLoadJob()
+        activeLoadKey = requestKey
+        activeLoadJob = scope.launch {
             val tmdbSettingsSnapshot = TmdbSettingsRepository.snapshot()
             val isTvTypeForWarm = type.equals("series", ignoreCase = true) || type.equals("anime", ignoreCase = true)
             val tvdbActiveForWarm = tmdbSettingsSnapshot.heroImageSource == HeroImageSource.TmdbMoviesTvdbShows &&
@@ -443,7 +463,7 @@ object MetaDetailsRepository {
                     )
                 val earlyMdb = if (shouldFetchMdbListOnMetaScreen(warmStub, metaLookupId, mdbListSettings)) {
                     async(Dispatchers.Default) {
-                        withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
+                        val enriched = withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
                             runCatching {
                                 MdbListMetadataService.enrichMeta(
                                     meta = warmStub,
@@ -452,6 +472,7 @@ object MetaDetailsRepository {
                                 )
                             }.getOrNull()
                         }
+                        EarlyMdbOutcome(enriched)
                     }
                 } else {
                     null
@@ -483,6 +504,7 @@ object MetaDetailsRepository {
                 if (earlyMdb != null || earlyInterests != null || earlyMlt != null) {
                     EarlyMetaEnrichments(
                         lookupId = metaLookupId,
+                        normalizedMediaType = normalizedMediaTypeForEarly(type),
                         mdbList = earlyMdb,
                         imdbInterests = earlyInterests,
                         moreLikeThis = earlyMlt,
@@ -571,6 +593,10 @@ object MetaDetailsRepository {
                         supplementalMeta = supplementalMeta?.mergeSupplementalMeta(raw) ?: raw
                         continue
                     }
+                    if (activeRequestKey != requestKey) {
+                        earlyEnrichments?.cancelAll()
+                        return@launch
+                    }
                     // The addon payload (~30-60ms) arrived before tmdbWarm (~120-250ms) finished:
                     // immediately kick off TVDB artwork (using raw.tvdbId so it skips TMDB
                     // /external_ids) and priority-season episode fetches IN PARALLEL with tmdbWarm
@@ -584,7 +610,8 @@ object MetaDetailsRepository {
                         }
                     }
                     val prioritySeasons = prioritySeasonsFor(raw, metaLookupId)
-                    if (tmdbWarmEnabled && type.isSeriesMetaType() && raw.videos.isNotEmpty()) {
+                    val isSeriesRecord = type.isSeriesMetaType() || raw.type.isSeriesMetaType()
+                    if (tmdbWarmEnabled && isSeriesRecord && raw.videos.isNotEmpty()) {
                         launch(Dispatchers.Default) {
                             withTimeoutOrNull(TMDB_ENRICH_TIMEOUT_MS) {
                                 runCatching {
@@ -647,6 +674,7 @@ object MetaDetailsRepository {
                 return@launch
             }
 
+            earlyEnrichments?.cancelAll()
             if (activeRequestKey != requestKey) return@launch
             _uiState.value = MetaDetailsUiState(
                 errorMessage = getString(Res.string.details_load_failed_all_addons),
@@ -726,6 +754,7 @@ object MetaDetailsRepository {
         peek(type, id)?.name?.trim()?.takeIf { it.isNotBlank() }
 
     fun clear() {
+        cancelActiveLoadJob()
         cancelBackgroundCompletionInternal()
         seasonCompletions.clear()
         activeRequestKey = null
@@ -1921,7 +1950,7 @@ object MetaDetailsRepository {
                 settings = mdbListSettings,
                 settingsFingerprint = metaScreenSettingsFingerprint,
                 artworkOnly = true,
-            )
+            ).meta
         }
         // Movies (and any record without episodes) have no episode decoration or air-time repair,
         // and TmdbMetadataService normalizes their trailer scope, so firstPass IS the full record.
@@ -2010,13 +2039,19 @@ object MetaDetailsRepository {
                     completeRemainingSeasons(requestKey, raw, supplementalMeta, metaLookupId)
                 }
             }
-        } else if (type.isSeriesMetaType() && activeRequestKey == requestKey) {
+        } else if ((type.isSeriesMetaType() || raw.type.isSeriesMetaType()) && activeRequestKey == requestKey) {
             // Episodes for a single-season show are already decorated; fetch per-season trailers
             // in the background (reusing the cached base TMDB enrichment) and patch them in.
             startBackgroundCompletion(requestKey) {
                 completeSeriesTrailers(requestKey, raw, supplementalMeta, metaLookupId)
             }
         }
+    }
+
+    private fun cancelActiveLoadJob() {
+        activeLoadJob?.cancel()
+        activeLoadJob = null
+        activeLoadKey = null
     }
 
     /** Stops background season/trailer completion for [type]/[id] once the user leaves its page. */
@@ -2092,6 +2127,8 @@ object MetaDetailsRepository {
 
     // Main-thread only (the repository scope and the screen's effects).
     private val seasonCompletions = HashMap<String, SeasonCompletion>()
+    private var activeLoadKey: String? = null
+    private var activeLoadJob: kotlinx.coroutines.Job? = null
     private var backgroundCompletionKey: String? = null
     private var backgroundCompletionJob: kotlinx.coroutines.Job? = null
 
@@ -2212,7 +2249,7 @@ object MetaDetailsRepository {
                 settings = mdbListSettings,
                 settingsFingerprint = metaScreenSettingsFingerprint,
                 artworkOnly = true,
-            )
+            ).meta
         }
         val cachedEntry = CachedMetaEntry(baseMeta = base)
         cachedMetaByRequestKey[requestKey] = cachedEntry
@@ -2221,6 +2258,7 @@ object MetaDetailsRepository {
         val stillActive = { activeRequestKey == requestKey }
 
         if (!shouldEnrichForMetaScreen(meta, fallbackItemId, mdbListSettings)) {
+            earlyEnrichments?.cancelAll()
             if (stillActive()) _uiState.value = MetaDetailsUiState(meta = base.withUnreleasedFilter())
             return
         }
@@ -2228,7 +2266,7 @@ object MetaDetailsRepository {
         // Keep a first-pass page on screen while this refines it; only a page with nothing to show
         // goes back to the spinner.
         if (stillActive()) _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
-        val enrichedMeta = withContext(Dispatchers.Default) {
+        val enrichResult = withContext(Dispatchers.Default) {
             enrichForMetaScreen(
                 requestKey = requestKey,
                 meta = meta,
@@ -2240,11 +2278,32 @@ object MetaDetailsRepository {
                 earlyEnrichments = earlyEnrichments,
             )
         }
+        val enrichedMeta = enrichResult.meta
         cachedMetaByRequestKey[requestKey] = cachedEntry.copy(
             metaScreenMeta = enrichedMeta,
             metaScreenSettingsFingerprint = metaScreenSettingsFingerprint,
         )
         if (stillActive()) _uiState.value = MetaDetailsUiState(meta = enrichedMeta.withUnreleasedFilter())
+        // Launch the late IMDb interests patch AFTER committing enrichedMeta on Main so it can
+        // never race ahead and get overwritten by the assignments above.
+        attachPendingInterests(requestKey, enrichResult.pendingInterests)
+    }
+
+    private fun attachPendingInterests(
+        requestKey: String,
+        pendingInterests: Deferred<List<ImdbInterest>>?,
+    ) {
+        if (pendingInterests == null) return
+        scope.launch(Dispatchers.Default) {
+            val late = runCatching { pendingInterests.await() }.getOrDefault(emptyList())
+            if (late.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    patchShownMeta(requestKey) { shown ->
+                        if (shown.imdbInterests.isNotEmpty()) shown else shown.copy(imdbInterests = late)
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -2278,12 +2337,17 @@ object MetaDetailsRepository {
         artworkResolved: MetaDetails? = null,
         /** Secondary lookups kicked off in parallel at the start of [load]. */
         earlyEnrichments: EarlyMetaEnrichments? = null,
-    ): MetaDetails {
+    ): MetaScreenEnrichResult {
         val canReuseEarly = earlyEnrichments != null &&
             meta.imdbTmdbIdentityTrusted &&
+            earlyEnrichments.normalizedMediaType == normalizedMediaTypeForEarly(meta.type) &&
             (meta.imdbId.isNullOrBlank() || meta.imdbId.equals(earlyEnrichments.lookupId, ignoreCase = true)) &&
             (meta.id == earlyEnrichments.lookupId || fallbackItemId == earlyEnrichments.lookupId)
+        if (!artworkOnly && !canReuseEarly) {
+            earlyEnrichments?.cancelAll()
+        }
 
+        var pendingInterests: Deferred<List<ImdbInterest>>? = null
         val moreLikeThisEnrichedMeta = if (artworkOnly) {
             meta
         } else {
@@ -2296,12 +2360,19 @@ object MetaDetailsRepository {
             }
             val (mdbEnriched, mltMeta) = coroutineScope {
                 val mdbDeferred = async {
-                    val reused = if (canReuseEarly) earlyEnrichments.mdbList?.await() else null
-                    if (reused != null) {
-                        meta.copy(
-                            externalRatings = reused.externalRatings,
-                            mdblistKeywords = reused.mdblistKeywords,
-                        )
+                    val earlyMdbTask = if (canReuseEarly) earlyEnrichments.mdbList else null
+                    if (earlyMdbTask != null) {
+                        val outcome = earlyMdbTask.await()
+                        val reused = outcome.result
+                        if (reused != null) {
+                            meta.copy(
+                                externalRatings = reused.externalRatings,
+                                mdblistKeywords = reused.mdblistKeywords,
+                            )
+                        } else {
+                            // Early MDBList already ran its full timeout budget; don't double-wait.
+                            meta
+                        }
                     } else {
                         withTimeoutOrNull(MDBLIST_ENRICH_TIMEOUT_MS) {
                             MdbListMetadataService.enrichMeta(
@@ -2314,7 +2385,9 @@ object MetaDetailsRepository {
                 }
                 val mltDeferred = async {
                     val reused = if (canReuseEarly) earlyEnrichments.moreLikeThis?.await() else null
-                    if (reused != null) {
+                    val usableEarlyMlt = reused != null &&
+                        (reused.first.isNotEmpty() || (meta.tmdbId == null && meta.imdbId.isNullOrBlank()))
+                    if (usableEarlyMlt && reused != null) {
                         meta.copy(
                             moreLikeThis = reused.first,
                             moreLikeThisSource = reused.second,
@@ -2333,21 +2406,13 @@ object MetaDetailsRepository {
                 runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
             } else {
                 // Give IMDb interests a tiny grace window if it is about to land; otherwise publish
-                // ratings and More Like This immediately and patch the hover tags when they arrive.
+                // ratings and More Like This immediately and let the Main-thread caller attach the
+                // late patch once cachedMetaByRequestKey / _uiState have been committed.
                 val quick = withTimeoutOrNull(IMDB_INTERESTS_INLINE_WAIT_MS) {
                     runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
                 }
                 if (quick == null) {
-                    scope.launch(Dispatchers.Default) {
-                        val late = runCatching { interestsDeferred.await() }.getOrDefault(emptyList())
-                        if (late.isNotEmpty()) {
-                            withContext(Dispatchers.Main) {
-                                patchShownMeta(requestKey) { shown ->
-                                    if (shown.imdbInterests.isNotEmpty()) shown else shown.copy(imdbInterests = late)
-                                }
-                            }
-                        }
-                    }
+                    pendingInterests = interestsDeferred
                 }
                 quick.orEmpty()
             }
@@ -2455,20 +2520,10 @@ object MetaDetailsRepository {
             )
         }
 
-        if (artworkOnly) return enrichedMeta
-
-        cachedMetaByRequestKey[requestKey] = cachedMetaByRequestKey[requestKey]
-            ?.copy(
-                metaScreenMeta = enrichedMeta,
-                metaScreenSettingsFingerprint = settingsFingerprint,
-            )
-            ?: CachedMetaEntry(
-                baseMeta = meta,
-                metaScreenMeta = enrichedMeta,
-                metaScreenSettingsFingerprint = settingsFingerprint,
-            )
-
-        return enrichedMeta
+        return MetaScreenEnrichResult(
+            meta = enrichedMeta,
+            pendingInterests = if (artworkOnly) null else pendingInterests,
+        )
     }
 
     private suspend fun applyMoreLikeThisSource(
@@ -2730,7 +2785,24 @@ private class TvdbWarmAnswer(val images: TvdbImageService.TvdbImages?)
 /** Secondary details enrichments launched in parallel with the addon + TMDB fetch in [MetaDetailsRepository.load]. */
 private class EarlyMetaEnrichments(
     val lookupId: String,
-    val mdbList: Deferred<MetaDetails?>?,
+    val normalizedMediaType: String,
+    val mdbList: Deferred<EarlyMdbOutcome>?,
     val imdbInterests: Deferred<List<ImdbInterest>>?,
     val moreLikeThis: Deferred<Pair<List<MetaPreview>, MoreLikeThisSource?>?>?,
+) {
+    fun cancelAll() {
+        mdbList?.cancel()
+        imdbInterests?.cancel()
+        moreLikeThis?.cancel()
+    }
+}
+
+private class EarlyMdbOutcome(val result: MetaDetails?)
+
+private class MetaScreenEnrichResult(
+    val meta: MetaDetails,
+    val pendingInterests: Deferred<List<ImdbInterest>>? = null,
 )
+
+private fun normalizedMediaTypeForEarly(type: String): String =
+    if (type.trim().equals("movie", ignoreCase = true)) "movie" else "tv"

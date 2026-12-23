@@ -1022,10 +1022,10 @@ internal object DesktopStorage {
                 // Keep the outgoing version as .bak: a hard link costs no copy, and the swap below
                 // replaces only the directory entry, so the link keeps the previous contents.
                 runCatching {
-                    Files.deleteIfExists(backupFile)
+                    ReadOnlyFiles.deleteIfExists(backupFile)
                     if (Files.exists(file)) Files.createLink(backupFile, file)
                 }
-                ReadOnlyFiles.retryClearing(file) {
+                ReadOnlyFiles.retryClearing(file, tmp) {
                     runCatching {
                         Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE)
                     }.recoverCatching {
@@ -1036,7 +1036,7 @@ internal object DesktopStorage {
                     }.getOrThrow()
                 }
             } catch (error: Throwable) {
-                runCatching { Files.deleteIfExists(tmp) }
+                ReadOnlyFiles.deleteIfExists(tmp)
                 throw error
             }
         }

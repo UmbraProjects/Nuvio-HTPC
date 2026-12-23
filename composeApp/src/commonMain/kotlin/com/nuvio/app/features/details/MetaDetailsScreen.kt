@@ -519,6 +519,16 @@ fun MetaDetailsScreen(
         onDispose { MetaDetailsRepository.cancelBackgroundCompletion(type, id) }
     }
 
+    LaunchedEffect(type, id) {
+        // Restore activeRequestKey, _uiState, and pending season completion when returning to a
+        // cached Details route (e.g. Detail A -> Detail B -> Back to Detail A) or deep-linking
+        // straight to a cached title; forward clicks via navigateIfResumed already set this.
+        if (!MetaDetailsRepository.stateBelongsTo(type, id)) {
+            autoLoadAttempted = true
+            MetaDetailsRepository.load(type, id)
+        }
+    }
+
     LaunchedEffect(type, id, displayedMeta, isSeedPreview, autoLoadAttempted) {
         if (!autoLoadAttempted && (displayedMeta == null || isSeedPreview)) {
             autoLoadAttempted = true
