@@ -1,7 +1,10 @@
 package com.nuvio.app
 
+import com.nuvio.app.core.storage.DesktopStorage
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
 
@@ -29,12 +32,18 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
     val lines = buildList {
         add("@echo off")
         add("setlocal enableextensions")
+        add("chcp 65001 >nul 2>&1")
         add("set \"PID=$pid\"")
         add("set \"EXE=$launcher\"")
+        add("set \"TASKLIST=%SystemRoot%\\System32\\tasklist.exe\"")
+        add("set \"FINDSTR=%SystemRoot%\\System32\\findstr.exe\"")
+        add("set \"PING=%SystemRoot%\\System32\\ping.exe\"")
+        add("set /a PTRIES=0")
         add(":waitloop")
-        add("tasklist /fi \"PID eq %PID%\" /nh 2>nul | findstr \"%PID%\" >nul")
-        add("if not errorlevel 1 (")
-        add("  timeout /t 1 /nobreak >nul")
+        add("\"%TASKLIST%\" /fi \"PID eq %PID%\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\"\\\"%PID%\\\"\" >nul")
+        add("if not errorlevel 1 if %PTRIES% lss 45 (")
+        add("  set /a PTRIES+=1")
+        add("  \"%PING%\" -n 2 127.0.0.1 >nul")
         add("  goto waitloop")
         add(")")
         // Children get a bounded wait each: an orphan that refuses to die must not stop the
@@ -42,10 +51,10 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
         childPids.forEachIndexed { index, child ->
             add("set /a TRIES=0")
             add(":child$index")
-            add("tasklist /fi \"PID eq $child\" /nh 2>nul | findstr \"$child\" >nul")
+            add("\"%TASKLIST%\" /fi \"PID eq $child\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\"\\\"$child\\\"\" >nul")
             add("if not errorlevel 1 if %TRIES% lss 15 (")
             add("  set /a TRIES+=1")
-            add("  timeout /t 1 /nobreak >nul")
+            add("  \"%PING%\" -n 2 127.0.0.1 >nul")
             add("  goto child$index")
             add(")")
         }
@@ -53,10 +62,17 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
         add("(goto) 2>nul & del \"%~f0\"")
         add("")
     }
-    Files.writeString(script, lines.joinToString("\r\n"), Charsets.US_ASCII)
-    // Same inner "cmd /c" as the updater's helper, so the self-deleting script cannot leave a shell open.
-    ProcessBuilder("cmd.exe", "/c", "start", "Nuvio Restart", "/min", "cmd.exe", "/c", script.toString())
+    Files.writeString(script, lines.joinToString("\r\n"), Charsets.UTF_8)
+    // /d disables Command Processor AutoRun; the inner "cmd /d /c" guarantees the helper exits
+    // cleanly when the script self-deletes; discarding stdio prevents inherited pipe stalls.
+    ProcessBuilder(
+        "cmd.exe", "/d", "/c", "start", "Nuvio Restart", "/min",
+        "cmd.exe", "/d", "/c", "\"${script}\"",
+    )
         .directory(installDir.toFile())
+        .redirectInput(ProcessBuilder.Redirect.PIPE)
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()
     exitSoon()
     return true
@@ -64,20 +80,42 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
 
 /**
  * Closes Nuvio through the window's normal exit (so stores flush and the player shuts down),
- * forcing it if that has not finished within 15 seconds.
+ * forcing it if that has not finished within a bounded window — even if the EDT or a shutdown
+ * hook hangs.
  */
-internal fun exitSoon() {
+internal fun exitSoon(delayMs: Long = 800L, threadName: String = "nuvio-restart-exit") {
+    DesktopSingleInstance.markExiting()
     Thread {
-        runCatching { Thread.sleep(800) }
-        val requested = runCatching {
-            var accepted = false
-            SwingUtilities.invokeAndWait { accepted = DesktopApplicationExit.request() }
-            accepted
-        }.getOrDefault(false)
-        if (requested) runCatching { Thread.sleep(15_000) }
+        runCatching { Thread.sleep(delayMs) }
+        // Hard-ceiling guard started before touching the EDT, so a deadlocked EDT or stuck
+        // shutdown hook can never leave Nuvio sitting as a zombie process holding instance.lock.
+        Thread({
+            runCatching { Thread.sleep(12_000L) }
+            runCatching { DesktopStorage.flushAll() }
+            runCatching { com.nuvio.app.features.player.desktop.DisplayRefreshSwitcher.restoreNow() }
+            runCatching { com.nuvio.app.features.music.potoken.BotGuardBrowser.stopAllAtExit() }
+            Runtime.getRuntime().halt(0)
+        }, "$threadName-hard-guard").apply { isDaemon = true }.start()
+
+        val done = CountDownLatch(1)
+        var accepted = false
+        runCatching {
+            SwingUtilities.invokeLater {
+                try {
+                    accepted = DesktopApplicationExit.request()
+                } finally {
+                    done.countDown()
+                }
+            }
+        }.onFailure { done.countDown() }
+        val completedOnEdt = runCatching { done.await(3_000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (completedOnEdt && accepted) {
+            runCatching { Thread.sleep(8_000L) }
+        }
+        runCatching { DesktopStorage.flushAll() }
         exitProcess(0)
     }.apply {
         isDaemon = true
-        name = "nuvio-restart-exit"
+        name = threadName
     }.start()
 }

@@ -2752,7 +2752,13 @@ val createNativeDistributable = tasks.register("createNativeDistributable") {
         root.resolve("app").listFiles().orEmpty()
             .filterNot { it.extension == "jar" || it.extension == "jsa" || it.name == "startup-classes.lst" }
             .forEach { entry -> entry.copyRecursively(dist.resolve("app/${entry.name}")) }
-        work.resolve("Nuvio.exe").copyTo(dist.resolve("Nuvio.exe"))
+        val nativeExe = work.resolve("Nuvio.exe").copyTo(dist.resolve("Nuvio.exe"))
+        // Couple build-info.properties to the compiled native exe so a partial update that overwrote
+        // the stamp while leaving an older Nuvio.exe behind is rejected at startup.
+        val distBuildInfo = dist.resolve("app/build-info.properties")
+        if (distBuildInfo.isFile) {
+            distBuildInfo.appendText("EXE_SIZE=${nativeExe.length()}\n")
+        }
         // Unpack onnxruntime's win-x64 DLLs beside the app instead of embedding 16.5 MB
         // uncompressed inside Nuvio.exe; OnnxRuntimeNatives.install() picks up app\onnxruntime.
         val ortJar = root.resolve("app").listFiles { file ->
