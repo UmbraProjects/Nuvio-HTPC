@@ -226,7 +226,12 @@ private fun NativePlayerSurface(
             // the page stays in sight and only the box is dark, the surface being black until a frame
             // comes. A hand-over's shield goes once the page has had a frame to draw.
             DesktopPlayerLaunchShield.hideAfter()
-        } else {
+        } else if (!hostFirstFullSizePaintComplete.value) {
+            // Only shield the initial NativePlayerHost mount before its first full-size black paint.
+            // On an in-place source switch (same NativePlayerHost, already painted black, and usually
+            // reused via replaceSource), popping an opaque AWT JWindow over live DirectComposition
+            // WebView2 + D3D11 mpv surfaces blacks out the Sources sheet/opening cover and causes
+            // 1-2 px DWM bleed-through slivers until playbackRestart.
             DesktopPlayerLaunchShield.showForActiveWindow()
         }
     }
@@ -370,15 +375,7 @@ private fun NativePlayerSurface(
                     // native pre-roll transaction to the normal runtime profile owner.
                     videoPipelineReady.value = true
                     PlaybackStartTrace.complete("playbackRestart")
-                    // Take the launch shield down as soon as there is a real frame behind it.
-                    // showForActiveWindow() re-arms a 3s fallback on every source change, but its
-                    // only early dismissal hangs off host.onFirstFullSizePaint, which fires once
-                    // per canvas peer — and an in-place source switch (next episode, source change)
-                    // reuses the same NativePlayerHost, so the canvas is never removed and that
-                    // callback never fires again. The shield then sat black over a playing file for
-                    // the full 3 seconds: audio running, frames rendering underneath, nothing
-                    // visible. This event is the frame-accurate signal the fallback was standing in
-                    // for. Harmless on a first load, where both paths simply restart the same timer.
+                    // Take the launch shield down if it is still up (first load or a route handoff).
                     DesktopPlayerLaunchShield.hideAfter()
                     // Attribute the frame to the attempt that issued the attach, not to whatever
                     // attempt is current: the controller drops events from superseded handles, so

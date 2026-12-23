@@ -497,7 +497,9 @@ internal class NativePlayerController(
             val hostViewPtr = AwtNativeViewResolver.resolveNativeViewPointer(host)
             val reuseHandle = if (canReuseLivePlayer(pending, hostViewPtr)) synchronized(handleLock) { handle } else 0L
             var previousHandle = if (reuseHandle != 0L) 0L else takePlayerHandle()
-            keyboardPanelOpen = false
+            if (reuseHandle == 0L || !controlsState.sourcesPanelOpen) {
+                keyboardPanelOpen = false
+            }
             lastSentControlsStructureKey = null
             // A reused player keeps its controls page, which already has its labels.
             if (reuseHandle == 0L) hudLabelsSent = false
