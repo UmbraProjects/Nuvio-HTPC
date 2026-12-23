@@ -412,7 +412,7 @@ internal class HttpZipRangeSource(
         response.body().close()
         val total = contentRangeTotal(response) ?: error("Server did not report the archive length.")
         expectedTotalLength = total
-        expectedETag = response.headers().firstValue("ETag").orElse(null)?.trim()?.takeIf(String::isNotBlank)
+        expectedETag = normalizeETag(response.headers().firstValue("ETag").orElse(null))
         total
     }
 
@@ -430,7 +430,7 @@ internal class HttpZipRangeSource(
             response.body().close()
             error("Archive size changed mid-download ($knownTotal -> $total).")
         }
-        val responseETag = response.headers().firstValue("ETag").orElse(null)?.trim()?.takeIf(String::isNotBlank)
+        val responseETag = normalizeETag(response.headers().firstValue("ETag").orElse(null))
         val knownETag = expectedETag
         if (knownETag != null && responseETag != null && responseETag != knownETag) {
             response.body().close()
@@ -457,6 +457,9 @@ internal class HttpZipRangeSource(
         }
         return response
     }
+
+    private fun normalizeETag(raw: String?): String? =
+        raw?.trim()?.removePrefix("W/")?.removePrefix("w/")?.trim()?.takeIf(String::isNotBlank)
 
     private fun contentRangeTotal(response: HttpResponse<*>): Long? =
         response.headers().firstValue("Content-Range").orElse(null)
@@ -535,7 +538,9 @@ internal class StallGuardInputStream(
 
     override fun close() {
         check.cancel(false)
-        delegate.close()
+        // When stalled, checkStall() has already launched an off-thread close for the wedged socket;
+        // calling delegate.close() synchronously here would still block the resuming thread.
+        if (!stalled) delegate.close()
     }
 }
 

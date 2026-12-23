@@ -80,5 +80,8 @@ expect object AppUpdaterPlatform {
 
     fun openUnknownSourcesSettings()
 
-    suspend fun installDownloadedApk(path: String): Result<UpdateInstallOutcome>
+    suspend fun installDownloadedApk(
+        path: String,
+        onBeforeRestart: (() -> Unit)? = null,
+    ): Result<UpdateInstallOutcome>
 }

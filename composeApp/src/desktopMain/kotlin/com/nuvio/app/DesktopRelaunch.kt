@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
 import kotlin.system.exitProcess
 
@@ -40,34 +41,36 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
         add("set \"PING=%SystemRoot%\\System32\\ping.exe\"")
         add("set /a PTRIES=0")
         add(":waitloop")
-        add("\"%TASKLIST%\" /fi \"PID eq %PID%\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\"\\\"%PID%\\\"\" >nul")
+        add("\"%TASKLIST%\" /fi \"PID eq %PID%\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\",\\\"%PID%\\\",\" >nul")
         add("if not errorlevel 1 if %PTRIES% lss 45 (")
         add("  set /a PTRIES+=1")
         add("  \"%PING%\" -n 2 127.0.0.1 >nul")
         add("  goto waitloop")
         add(")")
-        // Children get a bounded wait each: an orphan that refuses to die must not stop the
-        // restart altogether.
+        // Children share a bounded wait budget (20s total): orphans that refuse to die must not
+        // delay or block the restart.
+        add("set /a CHILD_WAITS=0")
         childPids.forEachIndexed { index, child ->
-            add("set /a TRIES=0")
             add(":child$index")
-            add("\"%TASKLIST%\" /fi \"PID eq $child\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\"\\\"$child\\\"\" >nul")
-            add("if not errorlevel 1 if %TRIES% lss 15 (")
-            add("  set /a TRIES+=1")
+            add("if %CHILD_WAITS% GEQ 20 goto children_done")
+            add("\"%TASKLIST%\" /fi \"PID eq $child\" /nh /fo csv 2>nul | \"%FINDSTR%\" /c:\",\\\"$child\\\",\" >nul")
+            add("if not errorlevel 1 (")
+            add("  set /a CHILD_WAITS+=1")
             add("  \"%PING%\" -n 2 127.0.0.1 >nul")
             add("  goto child$index")
             add(")")
         }
+        add(":children_done")
         add("start \"\" /D \"$installDir\" \"%EXE%\"")
         add("(goto) 2>nul & del \"%~f0\"")
         add("")
     }
     Files.writeString(script, lines.joinToString("\r\n"), Charsets.UTF_8)
-    // /d disables Command Processor AutoRun; the inner "cmd /d /c" guarantees the helper exits
-    // cleanly when the script self-deletes; discarding stdio prevents inherited pipe stalls.
+    // /d disables Command Processor AutoRun; leading `call` prevents cmd /c from stripping outer
+    // quotes when %TEMP% contains metacharacters; discarding stdio prevents inherited pipe stalls.
     ProcessBuilder(
         "cmd.exe", "/d", "/c", "start", "Nuvio Restart", "/min",
-        "cmd.exe", "/d", "/c", "\"${script}\"",
+        "cmd.exe", "/d", "/c", "call \"${script}\"",
     )
         .directory(installDir.toFile())
         .redirectInput(ProcessBuilder.Redirect.PIPE)
@@ -78,6 +81,8 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
     return true
 }
 
+private val exitSoonStarted = AtomicBoolean(false)
+
 /**
  * Closes Nuvio through the window's normal exit (so stores flush and the player shuts down),
  * forcing it if that has not finished within a bounded window — even if the EDT or a shutdown
@@ -85,6 +90,7 @@ internal fun relaunchAfterExit(scriptName: String): Boolean {
  */
 internal fun exitSoon(delayMs: Long = 800L, threadName: String = "nuvio-restart-exit") {
     DesktopSingleInstance.markExiting()
+    if (!exitSoonStarted.compareAndSet(false, true)) return
     Thread {
         runCatching { Thread.sleep(delayMs) }
         // Hard-ceiling guard started before touching the EDT, so a deadlocked EDT or stuck

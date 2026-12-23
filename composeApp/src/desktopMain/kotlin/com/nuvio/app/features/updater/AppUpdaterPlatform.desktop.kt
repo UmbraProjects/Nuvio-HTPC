@@ -265,7 +265,10 @@ actual object AppUpdaterPlatform {
      * we can't satisfy falls back to the original behaviour: reveal the archive so the user can
      * extract it manually.
      */
-    actual suspend fun installDownloadedApk(path: String): Result<UpdateInstallOutcome> = withContext(Dispatchers.IO) {
+    actual suspend fun installDownloadedApk(
+        path: String,
+        onBeforeRestart: (() -> Unit)?,
+    ): Result<UpdateInstallOutcome> = withContext(Dispatchers.IO) {
         runCatching {
             val archive = File(path)
             check(archive.isFile) { "The downloaded update archive is missing." }
@@ -273,7 +276,7 @@ actual object AppUpdaterPlatform {
             if (archive.name == deltaMarkerName) {
                 // Only the changed files were downloaded, so there is no archive to reveal: a delta is
                 // either swapped in or abandoned, and the retry downloads the whole zip.
-                val applied = runCatching { applyDeltaUpdateInPlace(archive) }.getOrElse { error ->
+                val applied = runCatching { applyDeltaUpdateInPlace(archive, onBeforeRestart) }.getOrElse { error ->
                     updaterLog.w(error) { "Delta update could not be applied" }
                     false
                 }
@@ -284,7 +287,7 @@ actual object AppUpdaterPlatform {
             }
 
             if (isInPlaceUpdateEnabled()) {
-                val applied = runCatching { applyPortableUpdateInPlace(archive) }.getOrElse { error ->
+                val applied = runCatching { applyPortableUpdateInPlace(archive, onBeforeRestart) }.getOrElse { error ->
                     updaterLog.w(error) { "In-place update failed; falling back to manual" }
                     false
                 }
@@ -311,7 +314,7 @@ private const val devBuildMarkerName = "dev-build"
  * build in once this process exits, then relaunches. Returns false (without side effects that
  * can't be recovered) whenever a precondition isn't met, so the caller can fall back to manual.
  */
-private fun applyPortableUpdateInPlace(archive: File): Boolean {
+private fun applyPortableUpdateInPlace(archive: File, onBeforeRestart: (() -> Unit)?): Boolean {
     val target = inPlaceTarget(logSkips = true) ?: return false
     val stagingDir = File(target.workDir, "staged")
     deleteRecursively(stagingDir)
@@ -333,6 +336,7 @@ private fun applyPortableUpdateInPlace(archive: File): Boolean {
         stagingDir = stagingDir,
         newFiles = newFiles,
         archiveToClean = archive.takeIf { it.absolutePath.isBatchSafe() },
+        onBeforeRestart = onBeforeRestart,
     )
     return true
 }
@@ -442,23 +446,28 @@ internal fun prepareTwoPhaseStaging(
         writeText(staleFiles.joinToString("\r\n"), Charsets.US_ASCII)
     }
 
-    val binaryFiles = sourceRoot.walkTopDown()
+    val rawBinaryFiles = sourceRoot.walkTopDown()
         .filter(File::isFile)
         .map { file -> file.relativeTo(sourceRoot).path.replace('/', '\\') }
         .filter { !it.equals(installManifestName, ignoreCase = true) }
-        .filter { it.isBatchSafe() && !it.startsWith("\\") && ':' !in it && ".." !in it.split('\\') }
         .sortedWith(String.CASE_INSENSITIVE_ORDER)
         .toList()
+    val unsafeFile = rawBinaryFiles.firstOrNull {
+        !it.isBatchSafe() || it.startsWith("\\") || ':' in it || ".." in it.split('\\')
+    }
+    check(unsafeFile == null) {
+        "Staged file path is not safe for batch swap: $unsafeFile"
+    }
     val stagedList = File(workDir, "staged-files.txt").apply {
-        writeText(binaryFiles.joinToString("\r\n"), Charsets.US_ASCII)
+        writeText(rawBinaryFiles.joinToString("\r\n"), Charsets.US_ASCII)
     }
 
     return PreparedSwapLayout(
         metaDir = metaDir,
         stagedFilesList = stagedList,
         staleFilesList = staleList,
-        binaryFileCount = binaryFiles.size,
-        totalChangedFileCount = binaryFiles.size + if (movedBuildInfo) 1 else 0,
+        binaryFileCount = rawBinaryFiles.size,
+        totalChangedFileCount = rawBinaryFiles.size + if (movedBuildInfo) 1 else 0,
     )
 }
 
@@ -473,8 +482,10 @@ private fun launchSwap(
     stagingDir: File,
     newFiles: List<String>,
     archiveToClean: File?,
+    onBeforeRestart: (() -> Unit)? = null,
 ) {
-    // Remove any stale swap-result from an earlier run before launching the new helper.
+    // Remove any stale swap-result from either candidate location before launching the new helper.
+    swapResultCandidates().forEach { runCatching { it.delete() } }
     runCatching { target.resultFile.delete() }
 
     val layout = prepareTwoPhaseStaging(
@@ -512,12 +523,16 @@ private fun launchSwap(
         totalChangedFileCount = layout.totalChangedFileCount,
     )
 
+    // Persist the optimistic nightly marker and clear ignored/snoozed flags BEFORE launching the
+    // detached helper and scheduling exit so a busy EDT can never miss recording the pending swap.
+    onBeforeRestart?.invoke()
+
     // Launch minimized and detached: the child cmd outlives our JVM and does the swap post-exit.
     // /d disables Command Processor AutoRun; the inner "cmd /d /c" guarantees a clean exit when
     // the script self-deletes; discarding stdio prevents inherited pipe stalls.
     ProcessBuilder(
         "cmd.exe", "/d", "/c", "start", "Nuvio Update", "/min",
-        "cmd.exe", "/d", "/c", "\"${batFile.absolutePath}\"",
+        "cmd.exe", "/d", "/c", "call \"${batFile.absolutePath}\"",
     )
         .directory(target.workDir)
         .redirectInput(ProcessBuilder.Redirect.PIPE)
@@ -593,7 +608,7 @@ private fun tryDeltaDownload(
     }.getOrNull()
 }
 
-private fun applyDeltaUpdateInPlace(marker: File): Boolean {
+private fun applyDeltaUpdateInPlace(marker: File, onBeforeRestart: (() -> Unit)?): Boolean {
     val target = inPlaceTarget(logSkips = true) ?: return false
     val stagingDir = File(target.workDir, deltaStagingName)
     if (!stagingDir.isDirectory) {
@@ -612,6 +627,7 @@ private fun applyDeltaUpdateInPlace(marker: File): Boolean {
         stagingDir = stagingDir,
         newFiles = newFiles,
         archiveToClean = null,
+        onBeforeRestart = onBeforeRestart,
     )
     return true
 }
@@ -776,24 +792,27 @@ internal fun writeHelperScript(
 
         add(":parent_timeout")
         add("echo [%date% %time%] FAILED: Nuvio (pid %PID%) did not exit within ${parentWaitSeconds}s>> \"%LOG%\"")
+        add("set \"SKIP_RELAUNCH=1\"")
         add("call :write_result failed parent_timeout")
         add("goto abort_no_change")
 
         // 2. Wait briefly for child processes (TorrServer, nuvio-usenet, WebView2) to unlock files in DST.
+        // Shared wait budget (20s total) prevents serial 15s*N stalls when multiple children linger.
         add(":waitchildren")
+        add("set /a CHILD_WAITS=0")
         childPids.forEachIndexed { index, child ->
-            add("set /a CTRIES=0")
             add(":child$index")
+            add("if %CHILD_WAITS% GEQ 20 goto waitchildren_done")
             add("\"%TASKLIST%\" /fi \"PID eq $child\" /nh /fo csv 2>nul > \"%PIDCHECK%\"")
             add("if errorlevel 1 goto child${index}_done")
             add("\"%FINDSTR%\" /c:\",\\\"$child\\\",\" \"%PIDCHECK%\" >nul 2>&1")
             add("if errorlevel 1 goto child${index}_done")
-            add("set /a CTRIES+=1")
-            add("if %CTRIES% GEQ 15 goto child${index}_done")
+            add("set /a CHILD_WAITS+=1")
             add("\"%PING%\" -n 2 127.0.0.1 >nul")
             add("goto child$index")
             add(":child${index}_done")
         }
+        add(":waitchildren_done")
         add("del /f /q \"%PIDCHECK%\" 2>nul")
 
         // 3. Pre-flight write-lock check on Nuvio.exe before modifying a single file in DST.
@@ -814,11 +833,14 @@ internal fun writeHelperScript(
         add("goto abort_no_change")
         add(":after_lock_check")
 
-        // 4. Back up every existing file in DST that Phase 1 will overwrite so we can roll back cleanly.
+        // 4. Back up every existing file in DST that Phase 1 or Phase 2 will overwrite so we can roll back cleanly.
         add("if exist \"%BACKUP%\" rmdir /s /q \"%BACKUP%\" 2>nul")
         add("mkdir \"%BACKUP%\" 2>nul")
         add("set \"BACKUP_ERR=0\"")
+        add("set \"RB_RC=0\"")
         add("if exist \"%STAGED_LIST%\" for /f \"usebackq delims=\" %%F in (\"%STAGED_LIST%\") do call :backup_one \"%%F\"")
+        add("call :backup_one \"$buildInfoRelativePath\"")
+        add("call :backup_one \"$installManifestName\"")
         add("if \"%BACKUP_ERR%\"==\"1\" goto abort_no_change")
 
         // 5. Phase 1: copy binaries, DLLs and resources (never build-info.properties / install-manifest.txt).
@@ -868,7 +890,7 @@ internal fun writeHelperScript(
         add("goto abort_after_rollback")
 
         add(":abort_after_rollback")
-        add("rmdir /s /q \"%BACKUP%\" 2>nul")
+        add("if %RB_RC% LSS 4 rmdir /s /q \"%BACKUP%\" 2>nul")
         add(":abort_no_change")
         add("del /f /q \"%PIDCHECK%\" 2>nul")
         add("del /f /q \"%STALE%\" 2>nul")
@@ -879,6 +901,11 @@ internal fun writeHelperScript(
             add("if not \"%ARCHIVE%\"==\"\" if exist \"%ARCHIVE%\" (")
             add("  echo [%date% %time%] revealing verified archive for manual extraction>> \"%LOG%\"")
             add("  start \"\" explorer.exe /select,\"%ARCHIVE%\"")
+            add("  goto finish")
+            add(")")
+            add("if not \"%SKIP_RELAUNCH%\"==\"1\" if exist \"%EXE%\" (")
+            add("  echo [%date% %time%] swap aborted; relaunching previous Nuvio from %DST%>> \"%LOG%\"")
+            add("  start \"\" /D \"%DST%\" \"%EXE%\"")
             add(")")
         }
         add("goto finish")
@@ -888,6 +915,8 @@ internal fun writeHelperScript(
         add("if \"%BACKUP_ERR%\"==\"1\" exit /b 0")
         add("set \"REL=%~1\"")
         add("if not exist \"%DST%\\%REL%\" exit /b 0")
+        // Do not try to copy a directory as a file (robocopy Phase 1/2 will report the conflict and roll back).
+        add("if exist \"%DST%\\%REL%\\\" exit /b 0")
         add("\"%ATTRIB%\" -R -H -S \"%DST%\\%REL%\" >nul 2>&1")
         add("for %%D in (\"%BACKUP%\\%REL%\") do if not exist \"%%~dpD\" mkdir \"%%~dpD\" 2>nul")
         add("copy /b /y \"%DST%\\%REL%\" \"%BACKUP%\\%REL%\" >nul 2>&1")
@@ -899,11 +928,19 @@ internal fun writeHelperScript(
 
         add(":do_rollback")
         add("if exist \"%STAGED_LIST%\" for /f \"usebackq delims=\" %%F in (\"%STAGED_LIST%\") do call :remove_added \"%%F\"")
-        add("if exist \"%BACKUP%\" \"%ROBOCOPY%\" \"%BACKUP%\" \"%DST%\" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >> \"%LOG%\" 2>&1")
+        add("call :remove_added \"$buildInfoRelativePath\"")
+        add("call :remove_added \"$installManifestName\"")
+        add("set \"RB_RC=0\"")
+        add("if exist \"%BACKUP%\" (")
+        add("  \"%ROBOCOPY%\" \"%BACKUP%\" \"%DST%\" /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >> \"%LOG%\" 2>&1")
+        add("  set \"RB_RC=%ERRORLEVEL%\"")
+        add(")")
+        add("if %RB_RC% GEQ 4 echo [%date% %time%] WARNING: rollback robocopy returned %RB_RC%; preserving backup at %BACKUP%>> \"%LOG%\"")
         add("exit /b 0")
 
         add(":remove_added")
         add("set \"REL=%~1\"")
+        add("if exist \"%DST%\\%REL%\\\" exit /b 0")
         add("if not exist \"%BACKUP%\\%REL%\" if exist \"%DST%\\%REL%\" del /f /q \"%DST%\\%REL%\" >nul 2>&1")
         add("exit /b 0")
 
@@ -926,16 +963,19 @@ internal fun writeHelperScript(
     return batFile
 }
 
+private fun swapResultCandidates(): List<File> = buildList {
+    add(File(portableUpdatesDirectory(), swapResultFileName))
+    resolveInstallRoot()?.let { add(File(File(it, fallbackUpdateDirName), swapResultFileName)) }
+}.distinctBy { it.absolutePath.lowercase(Locale.ROOT) }
+
 private fun consumeSwapResultOutcome(): PendingSwapOutcome {
-    val candidates = buildList {
-        add(File(portableUpdatesDirectory(), swapResultFileName))
-        resolveInstallRoot()?.let { add(File(File(it, fallbackUpdateDirName), swapResultFileName)) }
-    }
-    val resultFile = candidates.firstOrNull(File::isFile) ?: return PendingSwapOutcome.Unknown
+    val existing = swapResultCandidates().filter(File::isFile)
+    if (existing.isEmpty()) return PendingSwapOutcome.Unknown
+    val resultFile = existing.maxByOrNull { it.lastModified() } ?: return PendingSwapOutcome.Unknown
     val props = runCatching {
         Properties().apply { resultFile.inputStream().use { load(it) } }
     }.getOrNull()
-    runCatching { resultFile.delete() }
+    existing.forEach { runCatching { it.delete() } }
     if (props == null) return PendingSwapOutcome.Unknown
     val status = props.getProperty("status")?.trim()?.lowercase(Locale.ROOT)
     val reason = props.getProperty("reason")?.trim().orEmpty()

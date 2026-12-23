@@ -49,4 +49,14 @@ class DesktopSingleInstanceTest {
         val relaunched = DesktopSingleInstance.claim(dir)
         assertEquals(DesktopSingleInstance.Outcome.Primary, relaunched)
     }
+
+    @Test
+    fun `a link launch while primary has no window yet is acknowledged without retrying`() {
+        val dir = Files.createTempDirectory("nuvio-single-instance-link")
+        DesktopSingleInstance.onActivate = null
+        assertEquals(DesktopSingleInstance.Outcome.Primary, DesktopSingleInstance.claim(dir))
+
+        val second = DesktopSingleInstance.claim(dir, launchUrl = "nuvio://open/movie/tt0133093")
+        assertEquals(DesktopSingleInstance.Outcome.Secondary(signalled = true), second)
+    }
 }

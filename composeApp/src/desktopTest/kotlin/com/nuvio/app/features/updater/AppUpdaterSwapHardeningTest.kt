@@ -232,6 +232,92 @@ class AppUpdaterSwapHardeningTest {
 
         val resultProps = Properties().apply { resultFile.inputStream().use { load(it) } }
         assertEquals("failed", resultProps.getProperty("status"))
+        val reason = resultProps.getProperty("reason").orEmpty()
+        assertTrue(
+            reason.startsWith("robocopy_phase1_"),
+            "Expected Phase 1 robocopy rollback (not backup_failed), got reason='$reason'. Log:\n${logFile.takeIf(File::isFile)?.readText()}",
+        )
+    }
+
+    @Test
+    fun `phase 2 failure rolls back both phase 1 binaries and metadata`() {
+        if (!isWindows()) return
+
+        val install = tempDir("install phase2 rollback").apply {
+            touch("Nuvio.exe", "old-exe")
+            touch("app/build-info.properties", "BUILD_ID=old\n")
+            // A directory where install-manifest.txt goes forces Phase 2 robocopy to fail after
+            // Phase 1 has already copied Nuvio.exe and Phase 2 may have copied build-info.properties.
+            File(this, installManifestName).mkdirs()
+        }
+        val workDir = tempDir("work phase2 rollback")
+        val staging = File(workDir, "staged").apply {
+            mkdirs()
+            touch("Nuvio.exe", "new-exe")
+            touch("brand-new.dll", "added-dll")
+            touch("app/build-info.properties", "BUILD_ID=new\n")
+        }
+        val newFiles = listOf("Nuvio.exe", "brand-new.dll", "app\\build-info.properties")
+        val layout = prepareTwoPhaseStaging(
+            sourceRoot = staging,
+            workDir = workDir,
+            installRoot = install,
+            newFiles = newFiles,
+        )
+        val resultFile = File(workDir, "swap-result.properties")
+        val logFile = File(workDir, "updater.log")
+        val bat = writeHelperScript(
+            workDir = workDir,
+            pid = 999_999L,
+            sourceRoot = staging,
+            metaDir = layout.metaDir,
+            installRoot = install,
+            launcherExe = resolveLauncherExe(install),
+            stagingDir = staging,
+            backupDir = File(workDir, "rollback-backup"),
+            stagedList = layout.stagedFilesList,
+            staleList = layout.staleFilesList,
+            pidCheckFile = File(workDir, "pidcheck.tmp"),
+            resultFile = resultFile,
+            logFile = logFile,
+            archiveFile = null,
+            binaryFileCount = layout.binaryFileCount,
+            totalChangedFileCount = layout.totalChangedFileCount,
+            relaunch = false,
+            selfDelete = false,
+        )
+
+        runBatch(bat, workDir)
+
+        assertEquals("old-exe", File(install, "Nuvio.exe").readText(), "Nuvio.exe must be rolled back on Phase 2 failure")
+        assertEquals("BUILD_ID=old\n", File(install, "app/build-info.properties").readText(), "build-info must be rolled back on Phase 2 failure")
+        assertFalse(File(install, "brand-new.dll").exists(), "newly added file must be removed on Phase 2 rollback")
+        val resultProps = Properties().apply { resultFile.inputStream().use { load(it) } }
+        assertEquals("failed", resultProps.getProperty("status"))
+        assertTrue(
+            resultProps.getProperty("reason").orEmpty().startsWith("robocopy_phase2_"),
+            "Expected Phase 2 rollback reason, got '${resultProps.getProperty("reason")}'. Log:\n${logFile.takeIf(File::isFile)?.readText()}",
+        )
+    }
+
+    @Test
+    fun `prepareTwoPhaseStaging fails closed on non-batch-safe staged filenames`() {
+        val install = tempDir("install unsafe")
+        val workDir = tempDir("work unsafe")
+        val staging = File(workDir, "staged").apply {
+            mkdirs()
+            touch("Nuvio.exe", "new-exe")
+            touch("bad&name.dll", "unsafe")
+        }
+        val error = runCatching {
+            prepareTwoPhaseStaging(
+                sourceRoot = staging,
+                workDir = workDir,
+                installRoot = install,
+                newFiles = listOf("Nuvio.exe", "bad&name.dll"),
+            )
+        }.exceptionOrNull()
+        assertNotNull(error, "Non-batch-safe staged filename must be rejected instead of silently skipped")
     }
 
     private fun runBatch(bat: File, workDir: File): Int {

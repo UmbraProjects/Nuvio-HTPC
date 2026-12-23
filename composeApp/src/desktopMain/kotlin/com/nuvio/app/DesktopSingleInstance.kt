@@ -59,6 +59,8 @@ object DesktopSingleInstance {
     private const val ActivateWaitMaxMs = 1_500L
     private const val ActivateWaitPollMs = 50L
     private const val LockRetryAttempts = 24
+    private const val ExitingLockRetryAttempts = 60
+    private const val MaxNoWindowRetries = 3
     private const val LockRetryDelayMs = 250L
 
     private enum class SignalOutcome { Acknowledged, Exiting, NoWindow, NotReachable }
@@ -108,7 +110,10 @@ object DesktopSingleInstance {
         val lockPath = dataDir.resolve(LockFileName)
         val portFile = dataDir.resolve(PortFileName)
         var lastOutcome: SignalOutcome = SignalOutcome.NotReachable
-        repeat(LockRetryAttempts) { attempt ->
+        var noWindowCount = 0
+        var sawExiting = false
+        var attempt = 0
+        while (attempt < if (sawExiting) ExitingLockRetryAttempts else LockRetryAttempts) {
             val channel = FileChannel.open(
                 lockPath,
                 StandardOpenOption.CREATE,
@@ -135,10 +140,21 @@ object DesktopSingleInstance {
             lastOutcome = signal
             when (signal) {
                 SignalOutcome.Acknowledged -> return Outcome.Secondary(signalled = true)
-                SignalOutcome.Exiting, SignalOutcome.NoWindow, SignalOutcome.NotReachable -> {
-                    if (attempt < LockRetryAttempts - 1) {
-                        Thread.sleep(LockRetryDelayMs)
-                    }
+                SignalOutcome.Exiting -> {
+                    sawExiting = true
+                    attempt++
+                    if (attempt < ExitingLockRetryAttempts) Thread.sleep(LockRetryDelayMs)
+                }
+                SignalOutcome.NoWindow -> {
+                    noWindowCount++
+                    if (noWindowCount >= MaxNoWindowRetries) break
+                    attempt++
+                    Thread.sleep(LockRetryDelayMs)
+                }
+                SignalOutcome.NotReachable -> {
+                    attempt++
+                    val limit = if (sawExiting) ExitingLockRetryAttempts else LockRetryAttempts
+                    if (attempt < limit) Thread.sleep(LockRetryDelayMs)
                 }
             }
         }
@@ -197,10 +213,10 @@ object DesktopSingleInstance {
                             runCatching { com.nuvio.app.core.deeplink.handleAppUrl(url) }
                             if (activate != null) {
                                 runCatching { activate.invoke() }
-                                AcknowledgeReply
-                            } else {
-                                NoWindowReply
                             }
+                            // The deep link is already queued by handleAppUrl; always acknowledge so
+                            // the second process doesn't retry and deliver the same URL repeatedly.
+                            AcknowledgeReply
                         }
                         command == ActivateCommand -> {
                             if (activate != null) {
