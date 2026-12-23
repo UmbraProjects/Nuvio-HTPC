@@ -183,10 +183,13 @@ import com.nuvio.app.features.trakt.TraktConnectionMode
 import com.nuvio.app.features.trakt.TraktListTab
 import com.nuvio.app.features.trakt.TraktSettingsRepository
 import com.nuvio.app.features.themesong.DetailsThemeSong // fork:themesong
+import com.nuvio.app.features.library.LibraryClock
+import com.nuvio.app.features.trailer.HeroTrailerMetadataService
 import com.nuvio.app.features.trailer.TrailerPlaybackResolver
 import com.nuvio.app.features.trailer.TrailerPlaybackSource
 import com.nuvio.app.features.trailer.TrailerResolution
 import com.nuvio.app.features.trailer.TrailerUnavailableReason
+import com.nuvio.app.features.trailer.resolveNextTrailerSourceAfterError
 import com.nuvio.app.features.trailer.sourceOrNull
 import com.nuvio.app.features.watched.WatchedRepository
 import com.nuvio.app.features.watched.previousReleasedEpisodesBefore
@@ -977,11 +980,11 @@ fun MetaDetailsScreen(
                 // in place (mpv loadfile) instead of rebuilding the native surface — a rebuild
                 // comes up on a permanent black frame.
                 var heroTrailerDismissed by remember(meta.id, heroTrailerCandidate?.id) { mutableStateOf(false) }
-                // The trailer last clicked (null while the auto candidate plays), and whether its
-                // one retry after a playback error has been spent. YouTube refuses its media URLs
-                // (403) often enough that one fresh extraction is worth it, as the home hero does.
+                // The trailer last clicked (null while the auto candidate plays), plus recovery
+                // state for refused media URLs (fresh session once per cooldown, then fallback chain).
                 var heroTrailerLastClicked by remember(meta.id) { mutableStateOf<MetaTrailer?>(null) }
-                var heroTrailerRetryUsed by remember(meta.id) { mutableStateOf(false) }
+                var heroTrailerFreshSessionTried by remember(meta.id) { mutableStateOf(false) }
+                var heroTrailerResolvedAtMs by remember(meta.id) { mutableStateOf(0L) }
                 val heroTrailerMuted by HeroTrailerAudioState.muted.collectAsStateWithLifecycle()
                 val heroTrailerVolume by HeroTrailerAudioState.volume.collectAsStateWithLifecycle()
                 LaunchedEffect(
@@ -997,6 +1000,8 @@ fun MetaDetailsScreen(
                     heroTrailerAutoplayReady = false
                     heroTrailerManualPlayback = false
                     heroTrailerDismissed = false
+                    heroTrailerFreshSessionTried = false
+                    heroTrailerResolvedAtMs = 0L
                     // Seed this new trailer session's starting mute state from the "play with
                     // sound by default" setting (mirrors the home page's own toggle). The user
                     // can still interactively mute/adjust volume via the slider afterward.
@@ -1016,6 +1021,7 @@ fun MetaDetailsScreen(
                     if (resolvedSource == null) {
                         heroTrailerFinished = true
                     } else {
+                        heroTrailerResolvedAtMs = LibraryClock.nowEpochMs()
                         heroTrailerPlaybackSource = resolvedSource
                     }
                 }
@@ -1047,7 +1053,8 @@ fun MetaDetailsScreen(
                     trailerRequestToken += 1
                     val currentRequestToken = trailerRequestToken
                     heroTrailerLastClicked = trailer
-                    heroTrailerRetryUsed = false
+                    heroTrailerFreshSessionTried = false
+                    heroTrailerResolvedAtMs = 0L
                     // The source picker docks into the same hero area and holds trailers while
                     // open. A trailer click is the newer request, so it takes the area back.
                     StreamPickerController.close()
@@ -1078,6 +1085,7 @@ fun MetaDetailsScreen(
                         val resolvedSource = resolution?.sourceOrNull()
                         if (resolvedSource != null) {
                             heroTrailerFinished = false
+                            heroTrailerResolvedAtMs = LibraryClock.nowEpochMs()
                             heroTrailerPlaybackSource = resolvedSource
                             heroTrailerDismissed = false
                         } else {
@@ -1122,12 +1130,17 @@ fun MetaDetailsScreen(
                                     // player instead of the embedded popup (which can't be
                                     // resized and is capped to a small surface). Closing the
                                     // player pops back to this details screen.
+                                    val playable = HeroTrailerMetadataService.verifyOrFallback(resolvedSource)
+                                    if (currentRequestToken != trailerRequestToken) {
+                                        return@launch
+                                    }
                                     val trailerLabel = trailer.displayName ?: trailer.name
                                     onPlayTrailer.invoke(
                                         PlayerLaunch(
                                             title = trailerLabel,
-                                            sourceUrl = resolvedSource.videoUrl,
-                                            sourceAudioUrl = resolvedSource.audioUrl,
+                                            sourceUrl = playable.videoUrl,
+                                            sourceAudioUrl = playable.audioUrl,
+                                            sourceHeaders = playable.headers,
                                             streamTitle = trailerLabel,
                                             streamSubtitle = meta.name,
                                             providerName = "YouTube",
@@ -2482,16 +2495,43 @@ fun MetaDetailsScreen(
                                             heroTrailerManualPlayback = false
                                         },
                                         onHeroTrailerError = {
+                                            val failedSource = heroTrailerPlaybackSource
                                             val retryTrailer = heroTrailerLastClicked ?: heroTrailerCandidate
-                                            // Never while the picker is open: the retry goes
-                                            // through the click path, which would close it.
-                                            if (!heroTrailerRetryUsed && retryTrailer != null && streamPickerRequest == null) {
-                                                // The auto candidate keeps its mute state; the
-                                                // click path would otherwise turn sound on.
-                                                val keepMuted = heroTrailerLastClicked == null && heroTrailerMuted
-                                                playTrailerInHero.value(retryTrailer)
-                                                heroTrailerRetryUsed = true
-                                                if (keepMuted) HeroTrailerAudioState.setMuted(true)
+                                            // Never recover while the source picker is open over the hero.
+                                            if (failedSource != null && streamPickerRequest == null) {
+                                                trailerRequestToken += 1
+                                                val currentRequestToken = trailerRequestToken
+                                                val resolvedAtMs = heroTrailerResolvedAtMs
+                                                heroTrailerReady = false
+                                                trailerScope.launch {
+                                                    val recovery = resolveNextTrailerSourceAfterError(
+                                                        failedSource = failedSource,
+                                                        triedFreshSession = heroTrailerFreshSessionTried,
+                                                    ) { refused ->
+                                                        retryTrailer?.let {
+                                                            HeroTrailerMetadataService.replaceRefusedUrl(
+                                                                youtubeUrl = it.youtubePlaybackUrl(),
+                                                                refused = refused,
+                                                                resolvedAtMs = resolvedAtMs,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (currentRequestToken != trailerRequestToken) {
+                                                        return@launch
+                                                    }
+                                                    if (recovery != null) {
+                                                        heroTrailerFreshSessionTried = recovery.triedFreshSession
+                                                        if (recovery.usedFreshSession) {
+                                                            heroTrailerResolvedAtMs = LibraryClock.nowEpochMs()
+                                                        }
+                                                        heroTrailerPlaybackSource = recovery.nextSource
+                                                        heroTrailerDismissed = false
+                                                    } else {
+                                                        heroTrailerReady = false
+                                                        heroTrailerDismissed = true
+                                                        heroTrailerManualPlayback = false
+                                                    }
+                                                }
                                             } else {
                                                 heroTrailerReady = false
                                                 heroTrailerDismissed = true
