@@ -107,11 +107,12 @@ object PlayerNextEpisodeRules {
         thresholdMinutesBeforeEnd: Float,
     ): Boolean {
         // An error clip or debrid placeholder is not the episode, so it never leads into the next.
-        if (isShortPlaceholderDuration(durationMs)) return false
-        val outroSegments = skipIntervals.filter { it.type in OUTRO_SEGMENT_TYPES }
+        if (durationMs <= 0L || isShortPlaceholderDuration(durationMs)) return false
+        val outroSegments = skipIntervals.filter {
+            it.type in OUTRO_SEGMENT_TYPES && it.startTime * 1_000.0 < durationMs
+        }
 
         if (outroSegments.isNotEmpty()) {
-            if (durationMs <= 0L) return false
             val latestOutroEndMs = (outroSegments.maxOf { it.endTime } * 1_000.0).toLong()
             val postOutroGapMs = durationMs - latestOutroEndMs
 
@@ -146,7 +147,6 @@ object PlayerNextEpisodeRules {
         }
 
         // Fallback to the settings threshold when no outro data exists.
-        if (durationMs <= 0L) return false
         return when (thresholdMode) {
             NextEpisodeThresholdMode.PERCENTAGE -> {
                 val clampedPercent = thresholdPercent.coerceIn(97f, 100f)

@@ -267,4 +267,51 @@ class PlayerNextEpisodeRulesTest {
             assertTrue(picked?.season in setOf(2, 29), "Expected an aired episode, got $picked")
         }
     }
+
+    @Test
+    fun outroStartingPastOrAtFileEndFallsBackToConfiguredThreshold() {
+        val longReleaseOutro = listOf(SkipInterval(startTime = 2_506.0, endTime = 2_531.0, type = "outro", provider = "introdb"))
+        assertFalse(
+            PlayerNextEpisodeRules.shouldShowNextEpisodeCard(
+                positionMs = 2_403_719L,
+                durationMs = 2_428_000L,
+                skipIntervals = longReleaseOutro,
+                thresholdMode = NextEpisodeThresholdMode.PERCENTAGE,
+                thresholdPercent = 99f,
+                thresholdMinutesBeforeEnd = 0.5f,
+            ),
+        )
+        assertTrue(
+            PlayerNextEpisodeRules.shouldShowNextEpisodeCard(
+                positionMs = 2_403_720L,
+                durationMs = 2_428_000L,
+                skipIntervals = longReleaseOutro,
+                thresholdMode = NextEpisodeThresholdMode.PERCENTAGE,
+                thresholdPercent = 99f,
+                thresholdMinutesBeforeEnd = 0.5f,
+            ),
+        )
+
+        val fileEndOutro = listOf(SkipInterval(startTime = 2_428.0, endTime = 2_531.0, type = "outro", provider = "introdb"))
+        assertFalse(
+            PlayerNextEpisodeRules.shouldShowNextEpisodeCard(
+                positionMs = 2_397_999L,
+                durationMs = 2_428_000L,
+                skipIntervals = fileEndOutro,
+                thresholdMode = NextEpisodeThresholdMode.MINUTES_BEFORE_END,
+                thresholdPercent = 99f,
+                thresholdMinutesBeforeEnd = 0.5f,
+            ),
+        )
+        assertTrue(
+            PlayerNextEpisodeRules.shouldShowNextEpisodeCard(
+                positionMs = 2_398_000L,
+                durationMs = 2_428_000L,
+                skipIntervals = fileEndOutro,
+                thresholdMode = NextEpisodeThresholdMode.MINUTES_BEFORE_END,
+                thresholdPercent = 99f,
+                thresholdMinutesBeforeEnd = 0.5f,
+            ),
+        )
+    }
 }
