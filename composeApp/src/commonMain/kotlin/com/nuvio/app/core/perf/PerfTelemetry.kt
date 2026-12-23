@@ -52,6 +52,7 @@ object PerfTelemetry {
 
     private val lock = Any()
     private var executor: ScheduledExecutorService? = null
+    private var shutdownHookInstalled = false
     private var screen = "startup"
     private var windowStartedAtMs = System.currentTimeMillis()
 
@@ -66,6 +67,7 @@ object PerfTelemetry {
         get() = synchronized(lock) { screen }
 
     fun start(source: String) {
+        val installHook: Boolean
         synchronized(lock) {
             if (enabled) return
             windowStartedAtMs = System.currentTimeMillis()
@@ -80,12 +82,29 @@ object PerfTelemetry {
                 TimeUnit.MILLISECONDS,
             )
             executor = scheduler
+            installHook = !shutdownHookInstalled
+            shutdownHookInstalled = true
         }
-        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "nuvio-perf-telemetry-exit"))
+        if (installHook) {
+            Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "nuvio-perf-telemetry-exit"))
+        }
         screenLog.i {
             "perf telemetry on ($source): PerfNet/PerfStore/PerfWork summaries every ${SummaryIntervalMs / 1000}s " +
                 "and on each screen change"
         }
+    }
+
+    /** Turns performance telemetry off live (e.g. from Settings -> Advanced) without requiring a restart. */
+    fun stop() {
+        val toShutdown: ScheduledExecutorService?
+        synchronized(lock) {
+            if (!enabled) return
+            enabled = false
+            toShutdown = executor
+            executor = null
+        }
+        toShutdown?.shutdownNow()
+        screenLog.i { "perf telemetry off" }
     }
 
     // ---------------------------------------------------------------------------------------------

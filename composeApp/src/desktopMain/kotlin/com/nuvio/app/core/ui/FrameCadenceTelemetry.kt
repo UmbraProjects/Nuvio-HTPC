@@ -94,7 +94,7 @@ internal fun FrameCadenceTelemetry() {
     // FrameClockProbes for why a permanent awaiter is suspected of keeping the app rendering.
     // Gated, not merely toggleable: an always-on frame-clock awaiter costs 25% of the GPU on an
     // idle window. See FrameClockProbes.
-    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled && FrameClockProbes.windowFocused
+    val enabled = FrameBenchMode.probesEnabled && FrameClockProbes.enabled && FrameClockProbes.isActiveInView
     LaunchedEffect(enabled) {
         FrameCadence.reset()
         if (!enabled) return@LaunchedEffect

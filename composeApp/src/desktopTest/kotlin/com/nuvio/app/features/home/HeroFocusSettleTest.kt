@@ -229,5 +229,23 @@ class HeroFocusSettleTest {
 
         val atEnd = selectAheadEnrichmentItems(items, centerIndex = 99, wholeRow = false)
         assertEquals((95..99).map { "tmdb:$it" }, atEnd.map { it.id })
+
+        val homeBounded = selectAheadEnrichmentItems(items, centerIndex = 0, wholeRow = false, lookahead = 14)
+        assertEquals((0..14).map { "tmdb:$it" }, homeBounded.map { it.id })
+    }
+
+    @Test
+    fun `PerfTelemetry stops cleanly when toggled off and can restart`() {
+        val wasEnabled = com.nuvio.app.core.perf.PerfTelemetry.enabled
+        try {
+            com.nuvio.app.core.perf.PerfTelemetry.start("test")
+            assertEquals(true, com.nuvio.app.core.perf.PerfTelemetry.enabled)
+            com.nuvio.app.core.perf.PerfTelemetry.stop()
+            assertEquals(false, com.nuvio.app.core.perf.PerfTelemetry.enabled)
+            com.nuvio.app.core.perf.PerfTelemetry.start("test-restart")
+            assertEquals(true, com.nuvio.app.core.perf.PerfTelemetry.enabled)
+        } finally {
+            if (!wasEnabled) com.nuvio.app.core.perf.PerfTelemetry.stop()
+        }
     }
 }

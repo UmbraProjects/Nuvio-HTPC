@@ -1,6 +1,11 @@
 package com.nuvio.app.features.player.desktop
 
+import co.touchlab.kermit.Logger
 import com.nuvio.app.core.ui.DesktopArtworkCaches
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -29,8 +34,21 @@ import kotlin.concurrent.thread
  * cache back to its floor.
  */
 internal object DesktopIdleHeapTrim {
+    private val log = Logger.withTag("MemoryTrim")
+    private const val UnfocusedTrimDelayMs = 60_000L
+    /** Wait slightly longer than ManagedBitmapPool's 250 ms grace period so evicted bitmaps close before trim. */
+    private const val ManagedBitmapReaperSettleMs = 400L
 
     private var trimmedWhileHidden = false
+    private val hiddenTrimGeneration = AtomicLong(0L)
+    private val unfocusedTrimGeneration = AtomicLong(0L)
+    private val unfocusedScheduler by lazy {
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "nuvio-unfocused-trim").apply { isDaemon = true }
+        }
+    }
+    private val scheduleLock = Any()
+    private var pendingUnfocusedTask: ScheduledFuture<*>? = null
 
     /**
      * Call whenever the window's visibility changes. [visible] is false for both a minimised window
@@ -49,16 +67,97 @@ internal object DesktopIdleHeapTrim {
         DesktopArtworkCaches.onWindowVisibilityChanged(visible)
         if (visible) {
             trimmedWhileHidden = false
+            hiddenTrimGeneration.incrementAndGet()
+            DesktopArtworkCaches.onAppBackgrounded(false)
             return
         }
         if (trimmedWhileHidden) return
         trimmedWhileHidden = true
+        val gen = hiddenTrimGeneration.incrementAndGet()
+        cancelPendingUnfocusedTrim()
+        DesktopArtworkCaches.onAppBackgrounded(true)
         // Native frames went first, in the artwork-cache call above: that is the bigger reclaim,
         // and unlike the heap it is unaffected by whether this collection decides to uncommit
         // anything at all. Off the event thread: a concurrent explicit GC blocks its caller.
         thread(isDaemon = true, name = "nuvio-hidden-heap-trim") {
             evictCleanCachesNow()
+            runCatching { Thread.sleep(ManagedBitmapReaperSettleMs) }
+            if (hiddenTrimGeneration.get() != gen) return@thread
             com.nuvio.app.core.ui.MemoryTrimLog.trim(reason = "window hidden") { System.gc() }
+            if (hiddenTrimGeneration.get() != gen || isPlaybackBusy()) return@thread
+            trimWorkingSetNow(reason = "window hidden")
+        }
+    }
+
+    /**
+     * Called by [DesktopForegroundWatcher] when another application takes or yields the foreground
+     * (e.g. Alt-Tabbing to a game or video editor without minimising Nuvio). After
+     * [UnfocusedTrimDelayMs] unfocused with no active playback, drops CPU artwork caches, evicts
+     * idle disk/metadata caches + ONNX sessions, runs one idle GC, and asks Windows to release
+     * cold private working-set pages onto the Standby list.
+     */
+    fun onAppForegroundChanged(inForeground: Boolean) {
+        if (inForeground) {
+            unfocusedTrimGeneration.incrementAndGet()
+            cancelPendingUnfocusedTrim()
+            DesktopArtworkCaches.onAppBackgrounded(false)
+            return
+        }
+        val gen = unfocusedTrimGeneration.incrementAndGet()
+        synchronized(scheduleLock) {
+            pendingUnfocusedTask?.cancel(false)
+            pendingUnfocusedTask = unfocusedScheduler.schedule(
+                { runCatching { performUnfocusedTrim(gen) } },
+                UnfocusedTrimDelayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun cancelPendingUnfocusedTrim() {
+        synchronized(scheduleLock) {
+            pendingUnfocusedTask?.cancel(false)
+            pendingUnfocusedTask = null
+        }
+    }
+
+    private fun isPlaybackBusy(): Boolean =
+        DesktopArtworkCaches.isPlaybackActive ||
+            com.nuvio.app.features.screensaver.DesktopScreensaver.playerActive
+
+    private fun performUnfocusedTrim(generation: Long) {
+        if (unfocusedTrimGeneration.get() != generation || isPlaybackBusy()) return
+        DesktopArtworkCaches.onAppBackgrounded(true)
+        evictCleanCachesNow()
+        runCatching { Thread.sleep(ManagedBitmapReaperSettleMs) }
+        if (unfocusedTrimGeneration.get() != generation || isPlaybackBusy()) return
+        com.nuvio.app.core.ui.MemoryTrimLog.trim(reason = "app unfocused") { System.gc() }
+        if (unfocusedTrimGeneration.get() != generation || isPlaybackBusy()) return
+        trimWorkingSetNow(reason = "app unfocused")
+    }
+
+    private fun samplePrivateWorkingSetBytes(): Long {
+        val out = LongArray(9) { -1L }
+        return runCatching {
+            if (NativePlayerBridge.processMemoryBreakdown(out)) out[2] else -1L
+        }.getOrDefault(-1L)
+    }
+
+    private fun trimWorkingSetNow(reason: String) {
+        val before = samplePrivateWorkingSetBytes()
+        val trimmed = try {
+            NativePlayerBridge.trimWorkingSet()
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+        if (!trimmed) return
+        val after = samplePrivateWorkingSetBytes()
+        val mb = 1024L * 1024L
+        log.i {
+            "$reason working-set trim: privateWS ${if (before >= 0) "${before / mb}MB" else "?"} -> " +
+                if (after >= 0) "${after / mb}MB" else "?"
         }
     }
 

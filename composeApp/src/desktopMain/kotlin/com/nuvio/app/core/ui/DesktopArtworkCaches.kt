@@ -126,6 +126,7 @@ internal class DesktopArtworkMemoryCache(
 }
 
 internal const val PlaybackArtworkCacheBytes = 24L * 1024 * 1024
+internal const val BackgroundArtworkCacheBytes = 0L
 internal const val PlaybackScaledCacheBytes = 8L * 1024 * 1024
 
 /**
@@ -146,6 +147,7 @@ internal class DesktopArtworkCacheCoordinator(
     private var memoryCache: MemoryCache? = null
     private var browsingMaxBytes = 0L
     private var windowVisible = true
+    private var appBackgrounded = false
     private val playbackSessions = mutableSetOf<Any>()
     private var restricted = false
 
@@ -204,19 +206,34 @@ internal class DesktopArtworkCacheCoordinator(
         update()
     }
 
+    /**
+     * Deeper background trim for an unfocused/minimised idle window (no active playback): drops
+     * the CPU artwork cache to [BackgroundArtworkCacheBytes] (0 MB) so evicted bitmaps are closed
+     * deterministically while another app (game/renderer) is in front.
+     */
+    @Synchronized
+    fun onAppBackgrounded(backgrounded: Boolean) {
+        if (appBackgrounded == backgrounded) return
+        appBackgrounded = backgrounded
+        update()
+    }
+
     private fun update() {
-        val next = !windowVisible || playbackSessions.isNotEmpty()
+        val next = !windowVisible || appBackgrounded || playbackSessions.isNotEmpty()
+        applyMemoryBudget()
         if (restricted == next) return
         restricted = next
-        applyMemoryBudget()
         limitAnimations(restricted)
         limitScaledBitmaps(restricted)
     }
 
     private fun applyMemoryBudget() {
-        memoryCache?.maxSize = if (restricted) {
-            minOf(browsingMaxBytes, PlaybackArtworkCacheBytes)
-        } else browsingMaxBytes
+        memoryCache?.maxSize = when {
+            playbackSessions.isNotEmpty() -> minOf(browsingMaxBytes, PlaybackArtworkCacheBytes)
+            appBackgrounded -> BackgroundArtworkCacheBytes
+            !windowVisible -> minOf(browsingMaxBytes, PlaybackArtworkCacheBytes)
+            else -> browsingMaxBytes
+        }
     }
 }
 

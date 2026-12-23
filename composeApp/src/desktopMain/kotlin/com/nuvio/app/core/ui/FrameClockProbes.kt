@@ -36,9 +36,16 @@ internal object FrameClockProbes {
     var enabled by mutableStateOf(true)
         private set
 
-    /** Tracks whether the main window has focus so diagnostic frame probes pause in the background. */
+    /** Tracks whether the main window has AWT focus so diagnostic frame probes pause in the background. */
     var windowFocused by mutableStateOf(true)
         internal set
+
+    /** Tracks Win32 foreground ownership from DesktopForegroundWatcher so stale AWT focus cannot pin 120 FPS. */
+    var appForeground by mutableStateOf(true)
+        internal set
+
+    val isActiveInView: Boolean
+        get() = windowFocused && appForeground
 
     /** Returns the new state, or null when diagnostics are off and nothing changed. */
     fun toggle(): Boolean? {

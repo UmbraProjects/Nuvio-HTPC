@@ -10998,3 +10998,16 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_isForegroundProces
     GetWindowThreadProcessId(foreground, &pid);
     return pid == GetCurrentProcessId() ? JNI_TRUE : JNI_FALSE;
 }
+
+// Ask Windows to move cold private pages from the active working set to the Standby/Modified list
+// when Nuvio is minimised or sitting unfocused behind a game/renderer. Refocusing soft-faults any
+// needed pages back in microseconds without losing state.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_trimWorkingSet(JNIEnv *, jobject) {
+    return SetProcessWorkingSetSizeEx(
+        GetCurrentProcess(),
+        static_cast<SIZE_T>(-1),
+        static_cast<SIZE_T>(-1),
+        0
+    ) ? JNI_TRUE : JNI_FALSE;
+}

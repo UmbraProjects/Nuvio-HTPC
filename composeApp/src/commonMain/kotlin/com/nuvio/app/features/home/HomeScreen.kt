@@ -3682,9 +3682,11 @@ fun HomeScreen(
         tvRows.map { row -> row.metaItems.orEmpty().map { canonicalHeroKey(it.type, it.id) } }
     }
     val aheadHomeMode = displayMode is HomeContentMode.Normal
-    val aheadRowWindow = if (aheadHomeMode) -1 else tvFocusedRowIndex
-    val aheadItemBucket = if (aheadHomeMode) -1 else (tvFocus.itemIndex.coerceAtLeast(0) / AHEAD_ENRICH_BUCKET_SIZE)
-    if (heroFollowsFocusedItem && !posterCardStyle.catalogLandscapeModeEnabled) {
+    val aheadRowWindow = tvFocusedRowIndex.coerceAtLeast(0)
+    val aheadItemBucket = tvFocus.itemIndex.coerceAtLeast(0) / AHEAD_ENRICH_BUCKET_SIZE
+    val aheadScreenCovered = com.nuvio.app.core.ui.LocalScreenCovered.current
+    val aheadAppInView by com.nuvio.app.features.home.components.HomeHeroTrailerGate.appInView.collectAsStateWithLifecycle()
+    if (heroFollowsFocusedItem && !posterCardStyle.catalogLandscapeModeEnabled && !aheadScreenCovered && aheadAppInView) {
         LaunchedEffect(
             focusRowKeys,
             enabledAddonCount,
@@ -3694,9 +3696,10 @@ fun HomeScreen(
             aheadItemBucket,
         ) {
             val rows = tvRows
+            val rowRadius = if (aheadHomeMode) AHEAD_ENRICH_HOME_ROW_RADIUS else AHEAD_ENRICH_OTHER_ROW_RADIUS
             val nearestFirst = rows.indices
-                .filter { aheadHomeMode || kotlin.math.abs(it - aheadRowWindow) <= 1 }
-                .sortedBy { kotlin.math.abs(it - tvFocusedRowIndex.coerceAtLeast(0)) }
+                .filter { kotlin.math.abs(it - aheadRowWindow) <= rowRadius }
+                .sortedBy { kotlin.math.abs(it - aheadRowWindow) }
             val tvdbForShows = tmdbSettingsUiState.heroImageSource == HeroImageSource.TmdbMoviesTvdbShows
             val centerItem = tvFocus.itemIndex.coerceAtLeast(0)
             val permits = Semaphore(4)
@@ -3704,7 +3707,8 @@ fun HomeScreen(
                 val pending = selectAheadEnrichmentItems(
                     items = rows[rowIndex].metaItems.orEmpty(),
                     centerIndex = centerItem,
-                    wholeRow = aheadHomeMode,
+                    wholeRow = false,
+                    lookahead = if (aheadHomeMode) AHEAD_ENRICH_HOME_LOOKAHEAD else AHEAD_ENRICH_LOOKAHEAD,
                 )
                     .map { it.withNormalizedHeroBackdrop() }
                     .distinctBy { canonicalHeroKey(it.type, it.id) }
@@ -7302,22 +7306,27 @@ internal fun MetaPreview.heroNeedsMetadataFetch(
 private const val AHEAD_ENRICH_BUCKET_SIZE = 6
 private const val AHEAD_ENRICH_LOOKBEHIND = 4
 private const val AHEAD_ENRICH_LOOKAHEAD = 10
+private const val AHEAD_ENRICH_HOME_LOOKAHEAD = 14
+private const val AHEAD_ENRICH_HOME_ROW_RADIUS = 2
+private const val AHEAD_ENRICH_OTHER_ROW_RADIUS = 1
 
 /**
- * Slices a row for ahead hero-enrichment. Home rows are small and prewarmed, so the whole row is
- * scanned; Discover/Search/Library rows can hold 100+ uncached titles (some series with 4,000+
- * episodes), so enriching past a window around [centerIndex] caused minutes of idle HTTP + heap
- * churn after opening Discover.
+ * Slices a row for ahead hero-enrichment around [centerIndex]. Bounding the window prevents long
+ * rows (both on Discover/Search/Library and uncached Home catalog tails past `PrewarmPerRowLimit`)
+ * from crawling hundreds of off-screen titles (including 4,000-7,000 episode series JSONs) in the
+ * background.
  */
 internal fun selectAheadEnrichmentItems(
     items: List<MetaPreview>,
     centerIndex: Int,
-    wholeRow: Boolean,
+    wholeRow: Boolean = false,
+    lookbehind: Int = AHEAD_ENRICH_LOOKBEHIND,
+    lookahead: Int = AHEAD_ENRICH_LOOKAHEAD,
 ): List<MetaPreview> {
     if (wholeRow || items.isEmpty()) return items
     val clampedCenter = centerIndex.coerceIn(0, items.lastIndex)
-    val start = (clampedCenter - AHEAD_ENRICH_LOOKBEHIND).coerceAtLeast(0)
-    val endExclusive = (clampedCenter + AHEAD_ENRICH_LOOKAHEAD + 1).coerceAtMost(items.size)
+    val start = (clampedCenter - lookbehind).coerceAtLeast(0)
+    val endExclusive = (clampedCenter + lookahead + 1).coerceAtMost(items.size)
     return items.subList(start, endExclusive)
 }
 

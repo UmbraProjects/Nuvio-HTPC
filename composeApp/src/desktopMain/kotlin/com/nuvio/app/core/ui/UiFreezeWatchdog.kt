@@ -32,13 +32,15 @@ internal object UiFreezeWatchdog {
 
     @Volatile private var uiThread: Thread? = null
     @Volatile private var answeredAtNanos = 0L
+    @Volatile private var bypassPerfGate = false
 
     fun start() {
-        if (PerfTelemetry.enabled) startWatching()
+        if (PerfTelemetry.enabled) startWatching(bypassGate = false)
     }
 
     /** [start] without the perf-logging gate; for tests. */
-    internal fun startWatching() {
+    internal fun startWatching(bypassGate: Boolean = true) {
+        if (bypassGate) bypassPerfGate = true
         if (!started.compareAndSet(false, true)) return
         Thread(::loop, "nuvio-ui-freeze-watchdog").apply {
             isDaemon = true
@@ -49,6 +51,14 @@ internal object UiFreezeWatchdog {
 
     private fun loop() {
         while (true) {
+            if (!bypassPerfGate && !PerfTelemetry.enabled) {
+                try {
+                    Thread.sleep(1_000L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                continue
+            }
             runCatching { watchOnePing() }.onFailure { error -> log.w(error) { "watchdog failed" } }
             try {
                 Thread.sleep(PingMs)
@@ -79,11 +89,16 @@ internal object UiFreezeWatchdog {
         var interimLogged = false
         while (answeredAtNanos < postedAt) {
             Thread.sleep(SampleMs)
+            // Re-check immediately after sleeping so we never take a post-freeze sample or emit
+            // a "still frozen" warning after the EDT has already answered the ping.
+            if (answeredAtNanos >= postedAt) break
             val waitedMs = (System.nanoTime() - postedAt) / 1_000_000
             if (waitedMs < SampleAfterMs) continue
-            val thread = uiThread ?: continue
+            val thread = resolveUiThread() ?: continue
             val stack = thread.stackTrace
             if (stack.isEmpty()) continue
+            // Re-check once more in case the EDT unblocked while stackTrace was collecting.
+            if (answeredAtNanos >= postedAt) break
             samples++
             val key = appKey(stack)
             byApp[key] = (byApp[key] ?: 0) + 1
@@ -148,6 +163,23 @@ internal object UiFreezeWatchdog {
                     .joinToString(" < ") { it.shortName() }
                     .ifEmpty { "(jdk only) " + stack.take(3).joinToString(" < ") { it.shortName() } }
             }
+
+    /**
+     * Returns the cached EDT if still alive, otherwise finds `AWT-EventQueue-*` directly so a
+     * freeze on the very first startup ping (before any ping has ever answered) is still sampled.
+     */
+    internal fun resolveUiThread(): Thread? {
+        uiThread?.takeIf { it.isAlive }?.let { return it }
+        val found = Thread.getAllStackTraces().keys.firstOrNull {
+            it.isAlive && it.name.startsWith("AWT-EventQueue-")
+        } ?: return null
+        uiThread = found
+        return found
+    }
+
+    internal fun clearCachedUiThreadForTest() {
+        uiThread = null
+    }
 
     private fun runningThreads(ui: Thread): String {
         val self = Thread.currentThread()
