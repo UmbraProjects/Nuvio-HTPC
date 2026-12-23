@@ -113,7 +113,7 @@ internal actual object HeroBackdropFramer {
             return stored
         }
         val bitmap = (image as? BitmapImage)?.bitmap ?: return null
-        if (bitmap.width <= 0 || bitmap.height <= 0) return null
+        if (com.nuvio.app.core.ui.ManagedBitmapPool.isClosed(bitmap)) return null
 
         // Two layers showing the same backdrop (a fade back to it) share one analysis.
         val (deferred, owner) = synchronized(inFlight) {

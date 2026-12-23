@@ -176,6 +176,12 @@ internal actual fun NuvioAsyncImage(
                 }
                 is AsyncImagePainter.State.Success -> {
                     val image = state.result.image
+                    if (image is BitmapImage && ManagedBitmapPool.isClosed(image.bitmap)) {
+                        // Managed bitmap closed before reaching EDT (e.g. long GC stall): never dereference
+                        // its native handle or hand a closed painter to Skiko; fall back to any live retained frame.
+                        val fallbackPainter = retained.currentPainter() ?: placeholder
+                        return@remember state.copy(painter = fallbackPainter ?: state.painter)
+                    }
                     val wasEmpty = retained.currentPainter() == null
                     if (wasEmpty && state.result.dataSource == DataSource.NETWORK) {
                         shouldFadeNetworkLoad = true
@@ -192,14 +198,24 @@ internal actual fun NuvioAsyncImage(
                             retained.set(it.painter, bitmap = null)
                         }
                     } else if (image is BitmapImage) {
-                        val painter = image.toScaledBitmapPainter(
-                            desktopImageScaling = effectiveDesktopImageScaling,
-                            // Identity of the *source*, so a card scrolled away and back reuses the
-                            // reduction the previous painter already paid for.
-                            sourceKey = state.result.memoryCacheKey?.toString() ?: state.result.diskCacheKey,
-                        ) ?: PinnedBitmapPainter(state.painter, image.bitmap)
-                        state.copy(painter = painter).also {
-                            retained.set(painter, bitmap = image.bitmap)
+                        val painter = ManagedBitmapPool.withPin(image.bitmap) {
+                            image.toScaledBitmapPainter(
+                                desktopImageScaling = effectiveDesktopImageScaling,
+                                // Identity of the *source*, so a card scrolled away and back reuses the
+                                // reduction the previous painter already paid for.
+                                sourceKey = state.result.memoryCacheKey?.toString() ?: state.result.diskCacheKey,
+                            ) ?: PinnedBitmapPainter(state.painter, image.bitmap)
+                        }
+                        if (painter == null) {
+                            val fallbackPainter = retained.currentPainter() ?: placeholder
+                            state.copy(painter = fallbackPainter ?: state.painter)
+                        } else {
+                            val retainedOk = retained.set(painter, bitmap = image.bitmap)
+                            if (retainedOk) {
+                                state.copy(painter = painter)
+                            } else {
+                                state.copy(painter = placeholder ?: state.painter)
+                            }
                         }
                     } else {
                         state.also { retained.set(it.painter, bitmap = null) }
@@ -451,8 +467,14 @@ private class ScaledBitmapPainter(
 
         val bitmap = cachedBitmapFor(drawSize)
         val bitmapSize = cachedSize ?: drawSize
-        ManagedBitmapPool.withPin(bitmap.asSkiaBitmap()) {
+        val drew = ManagedBitmapPool.withPin(bitmap.asSkiaBitmap()) {
             drawScaledBitmap(bitmap, bitmapSize, drawSize)
+            true
+        }
+        if (drew == null) {
+            cachedBitmap = null
+            cachedSize = null
+            drawSource(drawSize)
         }
     }
 
@@ -637,19 +659,25 @@ private class RetainedArtwork : RememberObserver {
         return current
     }
 
-    fun set(nextPainter: Painter?, bitmap: Bitmap?) {
-        if (disposed) return
+    fun set(nextPainter: Painter?, bitmap: Bitmap?): Boolean {
+        if (disposed) return false
         val prevBitmap = pinnedBitmap
         if (bitmap !== prevBitmap) {
             if (remembered) {
                 val acquired = bitmap?.let(ManagedBitmapPool::retain) ?: false
                 prevBitmap?.let(ManagedBitmapPool::release)
-                pinnedBitmap = if (acquired) bitmap else null
+                if (bitmap != null && !acquired) {
+                    pinnedBitmap = null
+                    painter = null
+                    return false
+                }
+                pinnedBitmap = bitmap
             } else {
                 pinnedBitmap = bitmap
             }
         }
         painter = nextPainter
+        return true
     }
 
     override fun onRemembered() {

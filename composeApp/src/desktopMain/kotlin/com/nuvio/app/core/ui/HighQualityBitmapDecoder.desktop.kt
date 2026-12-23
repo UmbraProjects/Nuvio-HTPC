@@ -158,11 +158,18 @@ internal class HighQualityBitmapDecoder(
             }
         }.getOrNull() ?: return null
 
+        val maxHeroWidth = ImageCacheSettingsRepository.settings.value.backdropResolution.maxWidthPx
+        val unsizedCapped = !options.hasDesktopArtworkDestinationSize() &&
+            maxOf(scaled.width, scaled.height) > UnsizedMaxDecodePx &&
+            (targetWidth < scaled.width || targetHeight < scaled.height)
+        val cappedBelowScaled = unsizedCapped ||
+            (maxHeroWidth != null && options.size.isHeroArtworkSize() &&
+                scaled.width > maxHeroWidth && targetWidth < scaled.width)
         val finalBitmap = try {
             coroutineContext.ensureActive()
             when {
                 scaled.width == targetWidth && scaled.height == targetHeight -> scaled
-                keepsSourceSizeForGpu(scaled.width, scaled.height, targetWidth, targetHeight) -> scaled
+                !cappedBelowScaled && keepsSourceSizeForGpu(scaled.width, scaled.height, targetWidth, targetHeight) -> scaled
                 scaled.width < targetWidth * HalveWhileRatioAtLeast * 2 &&
                     scaled.height < targetHeight * HalveWhileRatioAtLeast * 2 -> {
                     // DCT k/8 already reduced into the 1.5x-4x Lanczos sweet spot: resample

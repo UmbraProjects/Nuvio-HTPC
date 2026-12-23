@@ -33,6 +33,12 @@ internal class DesktopArtworkMemoryCache(
      */
     private val largeKeys = LinkedHashSet<MemoryCache.Key>()
 
+    init {
+        (delegate as? StrongLruMemoryCache)?.onKeyEvicted = { evictedKey ->
+            synchronized(largeKeys) { largeKeys.remove(evictedKey) }
+        }
+    }
+
     override fun get(key: MemoryCache.Key): MemoryCache.Value? {
         val value = delegate[key] ?: run {
             synchronized(largeKeys) { largeKeys.remove(key) }
@@ -54,6 +60,7 @@ internal class DesktopArtworkMemoryCache(
         val storedBodyVersion = value.extras[BodyVersionExtra] as? Int
         val superseded = storedBodyVersion != null && storedBodyVersion != freshness.bodyVersion
         if (superseded || ImageFreshnessRegistry.nowMillis() >= freshness.expiresAtMillis) {
+            synchronized(largeKeys) { largeKeys.remove(key) }
             delegate.remove(key)
             return null
         }
@@ -65,16 +72,24 @@ internal class DesktopArtworkMemoryCache(
         if (ManagedBitmapPool.isImageClosed(value.image)) return
         val diskCacheKey = value.extras[CoilDiskCacheKeyExtra] as? String
         val freshness = diskCacheKey?.let(ImageFreshnessRegistry::get)
-        delegate[key] = if (freshness == null) {
+        val wrapped = if (freshness == null) {
             value
         } else {
             value.copy(extras = value.extras + (BodyVersionExtra to freshness.bodyVersion))
+        }
+        val stored = (delegate as? StrongLruMemoryCache)?.putIfAccepted(key, wrapped) ?: run {
+            delegate[key] = wrapped
+            true
+        }
+        if (!stored) {
+            synchronized(largeKeys) { largeKeys.remove(key) }
+            return
         }
         if (value.image.size >= LargeEntryBytes) {
             val evict = synchronized(largeKeys) {
                 largeKeys.remove(key)
                 largeKeys.add(key)
-                val cap = maxLargeEntries()
+                val cap = maxLargeEntries().coerceAtLeast(0)
                 buildList {
                     while (largeKeys.size > cap) {
                         val oldest = largeKeys.first()
@@ -84,6 +99,8 @@ internal class DesktopArtworkMemoryCache(
                 }
             }
             evict.forEach(delegate::remove)
+        } else {
+            synchronized(largeKeys) { largeKeys.remove(key) }
         }
     }
 

@@ -50,7 +50,7 @@ internal fun ImageRequest.Builder.enableManagedBitmap(): ImageRequest.Builder = 
  *    double-close, revive-after-close, and EDT stalls are impossible.
  */
 internal object ManagedBitmapPool {
-    internal const val DefaultGracePeriodMs = 250L
+    internal const val DefaultGracePeriodMs = 1_500L
     private const val SweepIntervalMs = 100L
     private const val Closed = -1
 
@@ -133,6 +133,11 @@ internal object ManagedBitmapPool {
         while (true) {
             val current = lease.refs.get()
             if (current <= 0) return
+            if (current == 1) {
+                // Stamp BEFORE dropping refs to 0 so a concurrent sweep() can never observe refs == 0
+                // with a stale timestamp from an earlier cycle and close the bitmap with 0 ms grace.
+                lease.unreferencedSinceNanos = clockNanos()
+            }
             if (lease.refs.compareAndSet(current, current - 1)) {
                 if (current == 1) {
                     lease.unreferencedSinceNanos = clockNanos()
@@ -300,11 +305,15 @@ internal object ManagedBitmapPool {
 @OptIn(ExperimentalCoilApi::class)
 internal class StrongLruMemoryCache(
     override val initialMaxSize: Long,
-    private val onStored: (MemoryCache.Value) -> Unit = {},
+    private val onStored: (MemoryCache.Value) -> Boolean = { true },
     private val onEvicted: (MemoryCache.Value) -> Unit = {},
     private val onAccessed: (MemoryCache.Value) -> Unit = {},
     private val isValueInvalid: (MemoryCache.Value) -> Boolean = { false },
 ) : MemoryCache {
+
+    /** Optional hook invoked outside [lock] whenever a key leaves the cache (eviction, expiry, removal, clear). */
+    @Volatile
+    internal var onKeyEvicted: ((MemoryCache.Key) -> Unit)? = null
 
     private val lock = Any()
     private val map = LinkedHashMap<MemoryCache.Key, MemoryCache.Value>(64, 0.75f, true)
@@ -321,7 +330,7 @@ internal class StrongLruMemoryCache(
                 currentMaxSize = value.coerceAtLeast(0L)
                 trimLocked(currentMaxSize)
             }
-            evicted.forEach(onEvicted)
+            notifyEvicted(evicted)
         }
 
     override val keys: Set<MemoryCache.Key>
@@ -340,40 +349,46 @@ internal class StrongLruMemoryCache(
                 value
             }
         }
-        invalidEvicted?.let(onEvicted)
+        if (invalidEvicted != null) {
+            onKeyEvicted?.invoke(key)
+            onEvicted(invalidEvicted)
+        }
         if (hit != null) onAccessed(hit)
         return hit
     }
 
     override fun set(key: MemoryCache.Key, value: MemoryCache.Value) {
-        if (isValueInvalid(value)) return
+        putIfAccepted(key, value)
+    }
+
+    /** Inserts [value] if it fits in [maxSize] and [onStored] accepts it; returns whether it is now stored. */
+    internal fun putIfAccepted(key: MemoryCache.Key, value: MemoryCache.Value): Boolean {
+        if (isValueInvalid(value)) return false
         val newSize = entrySize(value)
-        val evicted = ArrayList<MemoryCache.Value>()
+        val evicted = ArrayList<Pair<MemoryCache.Key, MemoryCache.Value>>()
         var stored = false
         synchronized(lock) {
             if (newSize > currentMaxSize) {
                 map.remove(key)?.let { old ->
                     currentSize -= entrySize(old)
-                    evicted.add(old)
+                    evicted.add(key to old)
                 }
-            } else {
+            } else if (onStored(value)) {
                 // Retain the incoming value BEFORE releasing any replaced value, so overwriting
                 // a key with the same Bitmap never drops its refcount to zero in between.
-                onStored(value)
+                // Checking onStored() under the lock also guarantees a closed bitmap is never
+                // placed into `map` (nor can a later cleanup remove a newer concurrent entry).
                 stored = true
                 map.put(key, value)?.let { old ->
                     currentSize -= entrySize(old)
-                    evicted.add(old)
+                    evicted.add(key to old)
                 }
                 currentSize += newSize
                 evicted.addAll(trimLocked(currentMaxSize))
             }
         }
-        if (stored && isValueInvalid(value)) {
-            // Defensive: if the value somehow closed concurrently, evict it immediately.
-            remove(key)
-        }
-        evicted.forEach(onEvicted)
+        notifyEvicted(evicted, skipKeyCallbackFor = if (stored) key else null)
+        return stored
     }
 
     override fun remove(key: MemoryCache.Key): Boolean {
@@ -382,6 +397,7 @@ internal class StrongLruMemoryCache(
                 currentSize -= entrySize(old)
             }
         } ?: return false
+        onKeyEvicted?.invoke(key)
         onEvicted(removed)
         return true
     }
@@ -389,31 +405,44 @@ internal class StrongLruMemoryCache(
     override fun trimToSize(size: Long) {
         val target = size.coerceAtLeast(0L)
         val evicted = synchronized(lock) { trimLocked(target) }
-        evicted.forEach(onEvicted)
+        notifyEvicted(evicted)
     }
 
     override fun clear() {
         val evicted = synchronized(lock) {
             if (map.isEmpty()) return
-            val snapshot = ArrayList(map.values)
+            val snapshot = map.entries.map { it.key to it.value }
             map.clear()
             currentSize = 0L
             snapshot
         }
-        evicted.forEach(onEvicted)
+        notifyEvicted(evicted)
     }
 
-    private fun trimLocked(targetSize: Long): List<MemoryCache.Value> {
+    private fun trimLocked(targetSize: Long): List<Pair<MemoryCache.Key, MemoryCache.Value>> {
         if (currentSize <= targetSize) return emptyList()
-        val evicted = ArrayList<MemoryCache.Value>()
+        val evicted = ArrayList<Pair<MemoryCache.Key, MemoryCache.Value>>()
         val iterator = map.entries.iterator()
         while (currentSize > targetSize && iterator.hasNext()) {
-            val eldest = iterator.next().value
+            val entry = iterator.next()
             iterator.remove()
-            currentSize -= entrySize(eldest)
-            evicted.add(eldest)
+            currentSize -= entrySize(entry.value)
+            evicted.add(entry.key to entry.value)
         }
         return evicted
+    }
+
+    private fun notifyEvicted(
+        evicted: List<Pair<MemoryCache.Key, MemoryCache.Value>>,
+        skipKeyCallbackFor: MemoryCache.Key? = null,
+    ) {
+        val keyHook = onKeyEvicted
+        for ((evictedKey, evictedValue) in evicted) {
+            if (keyHook != null && evictedKey != skipKeyCallbackFor) {
+                keyHook(evictedKey)
+            }
+            onEvicted(evictedValue)
+        }
     }
 
     private fun entrySize(value: MemoryCache.Value): Long = value.image.size.coerceAtLeast(0L)

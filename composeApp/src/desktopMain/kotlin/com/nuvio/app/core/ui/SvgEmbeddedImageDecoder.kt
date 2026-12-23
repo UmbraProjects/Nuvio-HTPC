@@ -78,12 +78,14 @@ internal suspend fun renderSvgWithImages(svg: String, loadImage: suspend (String
     }
 
     val scale = (TARGET_WIDTH / width).coerceIn(1f, MAX_SCALE)
-    val bitmap = Bitmap().apply {
-        allocPixels(ImageInfo.makeN32Premul((width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1)))
-    }
-    val dom = SVGDOM(Data.makeFromBytes(stripped.encodeToByteArray()))
-    val canvas = Canvas(bitmap)
+    val bitmap = Bitmap()
+    var dom: SVGDOM? = null
+    var canvas: Canvas? = null
+    var success = false
     try {
+        bitmap.allocPixels(ImageInfo.makeN32Premul((width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1)))
+        dom = Data.makeFromBytes(stripped.encodeToByteArray()).use(::SVGDOM)
+        canvas = Canvas(bitmap)
         dom.setContainerSize(width, height)
         canvas.scale(scale, scale)
         dom.render(canvas)
@@ -103,10 +105,12 @@ internal suspend fun renderSvgWithImages(svg: String, loadImage: suspend (String
                 true,
             )
         }
+        success = true
     } finally {
-        canvas.close()
-        dom.close()
+        canvas?.close()
+        dom?.close()
         loaded.forEach { it?.close() }
+        if (!success && !bitmap.isClosed) bitmap.close()
     }
     return bitmap
 }

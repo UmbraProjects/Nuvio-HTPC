@@ -280,7 +280,7 @@ class ManagedBitmapPoolTest {
 
     @Test
     fun `trimmed hero logos inherit ManagedBitmapPool tracking`() {
-        assertEquals(250L, ManagedBitmapPool.DefaultGracePeriodMs)
+        assertEquals(1_500L, ManagedBitmapPool.DefaultGracePeriodMs)
         val input = Bitmap().apply {
             allocN32Pixels(64, 64)
             org.jetbrains.skia.Canvas(this).apply {
@@ -300,5 +300,48 @@ class ManagedBitmapPoolTest {
         assertEquals(2, ManagedBitmapPool.sweep())
         assertTrue(input.isClosed)
         assertTrue(trimmed.isClosed)
+    }
+
+    @Test
+    fun `StrongLruMemoryCache rejects closed bitmap without replacing existing entry`() {
+        val bytes = 64L * 64L * 4L * 4L
+        val cache = newCache(bytes)
+        val live = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        val dead = newBitmap(64, 64).also(ManagedBitmapPool::register)
+        nowMs += 1_000L
+        // Pin live so only dead closes on sweep.
+        assertTrue(ManagedBitmapPool.retain(live))
+        assertEquals(1, ManagedBitmapPool.sweep())
+        assertTrue(dead.isClosed)
+
+        val key = MemoryCache.Key("same-key")
+        cache[key] = MemoryCache.Value(live.asImage())
+        ManagedBitmapPool.release(live)
+        // Attempting to store a closed bitmap under the same key must be rejected, preserving `live`.
+        cache[key] = MemoryCache.Value(dead.asImage())
+        assertTrue(cache[key]?.image === live.asImage() || (cache[key]?.image as? coil3.BitmapImage)?.bitmap === live)
+    }
+
+    @Test
+    fun `DesktopArtworkMemoryCache largeKeys drops ghost keys on rejection and LRU eviction`() {
+        // Capacity fits 2 large (1024x1024 = 4 MiB) entries; maxLargeEntries = 2.
+        val largeBytes = 1024L * 1024L * 4L
+        val cache = newCache(largeBytes * 2)
+        val a = newBitmap(1024, 1024).also(ManagedBitmapPool::register)
+        val b = newBitmap(1024, 1024).also(ManagedBitmapPool::register)
+        val c = newBitmap(1024, 1024).also(ManagedBitmapPool::register)
+
+        cache[MemoryCache.Key("a")] = MemoryCache.Value(a.asImage())
+        // Shrink to 0 so `b` is rejected and `a` is evicted; neither should linger as ghost largeKeys.
+        cache.maxSize = 0L
+        cache[MemoryCache.Key("b")] = MemoryCache.Value(b.asImage())
+        assertEquals(0L, cache.size)
+
+        // Restore budget for 2 large entries and insert b and c: both must stay cached.
+        cache.maxSize = largeBytes * 2
+        cache[MemoryCache.Key("b")] = MemoryCache.Value(b.asImage())
+        cache[MemoryCache.Key("c")] = MemoryCache.Value(c.asImage())
+        assertTrue(cache[MemoryCache.Key("b")] != null, "b must not be evicted by ghost largeKeys")
+        assertTrue(cache[MemoryCache.Key("c")] != null, "c must remain cached")
     }
 }

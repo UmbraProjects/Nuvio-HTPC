@@ -42,11 +42,13 @@ private object TrimTransparentEdgesTransformation : Transformation() {
  * still a logo.
  */
 internal fun trimTransparentEdges(input: Bitmap): Bitmap {
-    val width = input.width
-    val height = input.height
-    if (width <= 0 || height <= 0 || input.imageInfo.colorInfo.alphaType == ColorAlphaType.OPAQUE) return input
     val inputManaged = ManagedBitmapPool.isManaged(input)
     return ManagedBitmapPool.withPin(input) { pinnedInput ->
+        val width = pinnedInput.width
+        val height = pinnedInput.height
+        if (width <= 0 || height <= 0 || pinnedInput.imageInfo.colorInfo.alphaType == ColorAlphaType.OPAQUE) {
+            return@withPin pinnedInput
+        }
         runCatching {
             val alpha = pinnedInput.readPixels(
                 ImageInfo(width, height, ColorType.ALPHA_8, ColorAlphaType.PREMUL),
@@ -87,7 +89,13 @@ internal fun trimTransparentEdges(input: Bitmap): Bitmap {
                     surface.canvas.drawImage(image, -left.toFloat(), -top.toFloat())
                 }
                 val output = Bitmap().apply { allocPixels(pinnedInput.imageInfo.withWidthHeight(cropWidth, cropHeight)) }
-                if (surface.readPixels(output, 0, 0)) {
+                val ok = try {
+                    surface.readPixels(output, 0, 0)
+                } catch (error: Throwable) {
+                    output.close()
+                    throw error
+                }
+                if (ok) {
                     output.setImmutable()
                     if (inputManaged) ManagedBitmapPool.register(output)
                     output
