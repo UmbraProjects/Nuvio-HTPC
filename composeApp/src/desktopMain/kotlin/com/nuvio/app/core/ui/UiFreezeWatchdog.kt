@@ -31,7 +31,6 @@ internal object UiFreezeWatchdog {
     private val collectors = runCatching { ManagementFactory.getGarbageCollectorMXBeans() }.getOrDefault(emptyList())
 
     @Volatile private var uiThread: Thread? = null
-    @Volatile private var answeredAtNanos = 0L
     @Volatile private var bypassPerfGate = false
 
     fun start() {
@@ -75,9 +74,12 @@ internal object UiFreezeWatchdog {
         val postedAt = System.nanoTime()
         val gcCountAtPost = gcCount()
         val gcMsAtPost = gcMs()
+        val answered = AtomicBoolean(false)
+        val answeredAt = java.util.concurrent.atomic.AtomicLong(postedAt)
         EventQueue.invokeLater {
             uiThread = Thread.currentThread()
-            answeredAtNanos = System.nanoTime()
+            answeredAt.set(System.nanoTime())
+            answered.set(true)
         }
         val byApp = HashMap<String, Int>()
         // Per app bucket: how often each leaf (the innermost frames) was sampled. The line reports the most
@@ -87,18 +89,18 @@ internal object UiFreezeWatchdog {
         var samples = 0
         var running: String? = null
         var interimLogged = false
-        while (answeredAtNanos < postedAt) {
+        while (!answered.get()) {
             Thread.sleep(SampleMs)
             // Re-check immediately after sleeping so we never take a post-freeze sample or emit
             // a "still frozen" warning after the EDT has already answered the ping.
-            if (answeredAtNanos >= postedAt) break
+            if (answered.get()) break
             val waitedMs = (System.nanoTime() - postedAt) / 1_000_000
             if (waitedMs < SampleAfterMs) continue
             val thread = resolveUiThread() ?: continue
             val stack = thread.stackTrace
             if (stack.isEmpty()) continue
             // Re-check once more in case the EDT unblocked while stackTrace was collecting.
-            if (answeredAtNanos >= postedAt) break
+            if (answered.get()) break
             samples++
             val key = appKey(stack)
             byApp[key] = (byApp[key] ?: 0) + 1
@@ -112,7 +114,7 @@ internal object UiFreezeWatchdog {
                 log.w { line("still frozen after ${waitedMs}ms", samples, byApp, leafByApp, running, gcCountAtPost, gcMsAtPost) }
             }
         }
-        val frozenMs = (answeredAtNanos - postedAt) / 1_000_000
+        val frozenMs = (answeredAt.get() - postedAt) / 1_000_000
         if (frozenMs >= ReportMs) {
             log.w { line("${frozenMs}ms", samples, byApp, leafByApp, running, gcCountAtPost, gcMsAtPost) }
             // A long freeze also gets the whole stack of where it sat most, once, on its own lines.

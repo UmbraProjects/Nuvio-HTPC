@@ -36,9 +36,11 @@ import kotlin.concurrent.thread
 internal object DesktopIdleHeapTrim {
     private val log = Logger.withTag("MemoryTrim")
     private const val UnfocusedTrimDelayMs = 60_000L
-    /** Wait slightly longer than ManagedBitmapPool's 250 ms grace period so evicted bitmaps close before trim. */
-    private const val ManagedBitmapReaperSettleMs = 400L
+    /** Wait slightly longer than ManagedBitmapPool's 1.5 s grace period so evicted bitmaps close before trim. */
+    private const val ManagedBitmapReaperSettleMs = 1_700L
 
+    @Volatile
+    private var windowVisible = true
     private var trimmedWhileHidden = false
     private val hiddenTrimGeneration = AtomicLong(0L)
     private val unfocusedTrimGeneration = AtomicLong(0L)
@@ -61,6 +63,7 @@ internal object DesktopIdleHeapTrim {
      * thread too.)
      */
     fun onWindowVisibilityChanged(visible: Boolean) {
+        windowVisible = visible
         // Home trailers stop while nobody can see them, and the hero stops rotating.
         com.nuvio.app.features.home.components.HomeHeroTrailerGate.setWindowVisible(visible)
         com.nuvio.app.core.diagnostics.DesktopIoLog.windowShown = visible
@@ -82,7 +85,7 @@ internal object DesktopIdleHeapTrim {
         thread(isDaemon = true, name = "nuvio-hidden-heap-trim") {
             evictCleanCachesNow()
             runCatching { Thread.sleep(ManagedBitmapReaperSettleMs) }
-            if (hiddenTrimGeneration.get() != gen) return@thread
+            if (hiddenTrimGeneration.get() != gen || isPlaybackBusy()) return@thread
             com.nuvio.app.core.ui.MemoryTrimLog.trim(reason = "window hidden") { System.gc() }
             if (hiddenTrimGeneration.get() != gen || isPlaybackBusy()) return@thread
             trimWorkingSetNow(reason = "window hidden")
@@ -103,6 +106,8 @@ internal object DesktopIdleHeapTrim {
             DesktopArtworkCaches.onAppBackgrounded(false)
             return
         }
+        // Minimised/hidden windows already ran the immediate hidden trim; don't schedule a second pass.
+        if (!windowVisible) return
         val gen = unfocusedTrimGeneration.incrementAndGet()
         synchronized(scheduleLock) {
             pendingUnfocusedTask?.cancel(false)

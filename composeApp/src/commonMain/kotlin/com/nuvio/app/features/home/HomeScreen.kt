@@ -3753,7 +3753,7 @@ fun HomeScreen(
     // just Home: Discover served 24% of backdrops from memory against Home's 88% before this
     // (2026-10-16). Outside Home the hero can hold a row's own art until enrichment replaces it,
     // so there only a backdrop that is already final is decoded: an enriched one, or provider art.
-    if (heroFollowsFocusedItem && settledHeroFocus.rowIndex >= 0) {
+    if (heroFollowsFocusedItem && settledHeroFocus.rowIndex >= 0 && !aheadScreenCovered && aheadAppInView) {
         val isHomeMode = displayMode is HomeContentMode.Normal
         val settledRowIndex = settledHeroFocus.rowIndex
         val settledItemIndex = settledHeroFocus.itemIndex

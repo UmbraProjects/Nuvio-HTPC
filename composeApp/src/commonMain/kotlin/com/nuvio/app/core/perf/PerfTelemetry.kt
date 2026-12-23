@@ -119,17 +119,24 @@ object PerfTelemetry {
         if (!enabled) return
         val previous: String
         val spentMs: Long
+        val currentExecutor: ScheduledExecutorService?
         synchronized(lock) {
-            if (name == screen) return
+            if (!enabled || name == screen) return
             previous = screen
             spentMs = System.currentTimeMillis() - windowStartedAtMs
+            currentExecutor = executor
         }
         UiStallSampler.arm("screen $name")
         // Off the caller's thread: this is reached from composition.
-        executor?.execute {
-            flush()
-            synchronized(lock) { screen = name }
-            screenLog.i { "-> $name (from $previous, window ${spentMs / 1000.0}s)" }
+        // Guard against RejectedExecutionException if stop() shuts down the executor concurrently.
+        currentExecutor?.let { exec ->
+            runCatching {
+                exec.execute {
+                    flush()
+                    synchronized(lock) { screen = name }
+                    screenLog.i { "-> $name (from $previous, window ${spentMs / 1000.0}s)" }
+                }
+            }
         }
     }
 
@@ -183,8 +190,9 @@ object PerfTelemetry {
         bytes: Long = -1L,
         failure: Throwable? = null,
     ) {
-        if (!enabled || startNanos == 0L) return
+        if (startNanos == 0L) return
         inFlight.decrementAndGet()
+        if (!enabled) return
         recordHttp(client, method, url, status, (System.nanoTime() - startNanos) / 1_000_000, bytes, failure)
     }
 

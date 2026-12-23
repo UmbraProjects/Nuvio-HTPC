@@ -1,7 +1,6 @@
 package com.nuvio.app.features.player.desktop
 
 import co.touchlab.kermit.Logger
-import com.nuvio.app.core.ui.FrameClockProbes
 import com.nuvio.app.features.home.components.HomeHeroTrailerGate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,7 +51,6 @@ internal object DesktopForegroundWatcher {
                     _inForeground.value = next
                     log.i { if (next) "Nuvio in front" else "another application in front" }
                     HomeHeroTrailerGate.setAppForeground(next)
-                    FrameClockProbes.appForeground = next
                     DesktopIdleHeapTrim.onAppForegroundChanged(next)
                 }
                 try {

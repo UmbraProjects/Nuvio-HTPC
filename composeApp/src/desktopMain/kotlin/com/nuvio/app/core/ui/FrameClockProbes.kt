@@ -40,13 +40,6 @@ internal object FrameClockProbes {
     var windowFocused by mutableStateOf(true)
         internal set
 
-    /** Tracks Win32 foreground ownership from DesktopForegroundWatcher so stale AWT focus cannot pin 120 FPS. */
-    var appForeground by mutableStateOf(true)
-        internal set
-
-    val isActiveInView: Boolean
-        get() = windowFocused && appForeground
-
     /** Returns the new state, or null when diagnostics are off and nothing changed. */
     fun toggle(): Boolean? {
         if (!FrameBenchMode.probesEnabled) return null
