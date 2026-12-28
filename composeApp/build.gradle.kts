@@ -643,6 +643,39 @@ val buildWindowsPlayerBridge = tasks.register<Exec>("buildWindowsPlayerBridge") 
     commandLine(windowsPlayerBridgeCommand)
 }
 
+// TV-led Dolby Vision tunnel DLL + exit helper (NVIDIA HDMI displays).
+val windowsDvTunnelSourceDir = layout.projectDirectory.dir("src/desktopMain/native/windows/dv-tunnel")
+val windowsDvTunnelOutputDir = layout.buildDirectory.dir("native/windows-dv-tunnel")
+val windowsDvTunnelDll = windowsDvTunnelOutputDir.map { it.file("nuvio_dv_tunnel.dll") }
+val windowsDvExitHelperExe = windowsDvTunnelOutputDir.map { it.file("nuvio-dv-exit-helper.exe") }
+val windowsCustomLibmpvFile = providers.gradleProperty("nuvio.windows.customLibmpv").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?.let(::File)
+    ?: layout.buildDirectory.file("native/windows-libmpv-custom/libmpv-2.dll").get().asFile
+val buildWindowsDvTunnel = tasks.register<Exec>("buildWindowsDvTunnel") {
+    notCompatibleWithConfigurationCache("Builds the Windows TV-led Dolby Vision tunnel DLL and exit helper.")
+    enabled = isWindowsHost && rootProject.projectDir.resolve("vendor/nvapi/nvapi.h").exists()
+    inputs.dir(windowsDvTunnelSourceDir)
+    inputs.dir(rootProject.projectDir.resolve("vendor/nvapi"))
+    outputs.file(windowsDvTunnelDll)
+    outputs.file(windowsDvExitHelperExe)
+    val scriptPath = windowsDvTunnelSourceDir.file("build_dv_tunnel.ps1").asFile.absolutePath
+    val outDirPath = windowsDvTunnelOutputDir.get().asFile.absolutePath
+    val ffmpegInc = providers.gradleProperty("nuvio.windows.ffmpeg.includeDir").orNull.orEmpty()
+    val args = mutableListOf(
+        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", scriptPath,
+        "-OutDir", outDirPath,
+    )
+    if (ffmpegInc.isNotBlank()) {
+        args.addAll(listOf("-FfmpegIncludeDir", ffmpegInc))
+    }
+    if (!windowsVcvarsPath.isNullOrBlank()) {
+        args.addAll(listOf("-VcvarsPath", windowsVcvarsPath))
+    }
+    commandLine(args)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Nuvio Engine (NuvioMedia/nuvio-engine): the in-process libtorrent P2P engine, built as one DLL
 // that also carries the JNI bridge (see src/desktopMain/native/nuvio-engine/CMakeLists.txt).
@@ -1072,6 +1105,7 @@ tasks.register<Exec>("nativePlaybackStartupTest") {
 val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRuntime") {
     notCompatibleWithConfigurationCache("Validates and bundles host-local Windows native player runtime DLLs.")
     enabled = isWindowsHost
+    dependsOn(buildWindowsDvTunnel)
     into(windowsPlayerRuntimeOutput)
     doFirst {
         if (missingWindowsPlayerRuntimeInputs.isNotEmpty()) {
@@ -1097,14 +1131,37 @@ val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRunt
                     "Rebuild FFmpeg without --enable-whisper before packaging Nuvio.",
             )
         }
+        val allowStockLibmpv =
+            providers.gradleProperty("nuvio.windows.allowStockLibmpv").orNull?.toBoolean() == true
+        if (buildWindowsDvTunnel.get().enabled && !allowStockLibmpv) {
+            val activeLibmpv = windowsCustomLibmpvFile.takeIf { it.isFile }
+                ?: windowsLibmpvRuntimeDir?.resolve("libmpv-2.dll")
+            val hasDvTunnelHook = activeLibmpv != null && activeLibmpv.isFile &&
+                activeLibmpv.readBytes().toString(Charsets.ISO_8859_1).contains("d3d11-dv-tunnel")
+            if (!hasDvTunnelHook) {
+                throw GradleException(
+                    "Bundled libmpv-2.dll (${activeLibmpv?.absolutePath ?: "missing"}) does not include the " +
+                        "TV-led Dolby Vision tunnel patch (d3d11-dv-tunnel). Place the patched DLL at " +
+                        "${windowsCustomLibmpvFile.absolutePath}, pass -Pnuvio.windows.customLibmpv=..., " +
+                        "or pass -Pnuvio.windows.allowStockLibmpv=true to build without DV tunnel support.",
+                )
+            }
+        }
     }
     if (windowsWebView2LoaderDll.exists()) {
         from(windowsWebView2LoaderDll)
     }
     if (windowsLibmpvRuntimeDir?.exists() == true) {
+        val useCustomLibmpv = windowsCustomLibmpvFile.isFile
         from(windowsLibmpvRuntimeDir) {
             include("*.dll")
             exclude(windowsUnusedLibmpvRuntimeDlls)
+            if (useCustomLibmpv) {
+                exclude("libmpv-2.dll")
+            }
+        }
+        if (useCustomLibmpv) {
+            from(windowsCustomLibmpvFile)
         }
         // mpv's VapourSynth filter opens this fixed filename at runtime. Ship the alias in the
         // image instead of creating another executable file on first launch.
@@ -1112,6 +1169,9 @@ val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRunt
             include("libvapoursynth-script-0.dll")
             rename { "vsscript.dll" }
         }
+    }
+    from(windowsDvTunnelOutputDir) {
+        include("nuvio_dv_tunnel.dll", "nuvio-dv-exit-helper.exe")
     }
 }
 
@@ -1311,6 +1371,8 @@ val bundleTorrServer = providers.gradleProperty("nuvio.windows.bundleTorrServer"
 val externalDesktopResources = buildList {
     if (bundleTorrServer) add("torrserver/**")
     add("backdrop-framing/**")
+    // Pause-overlay scene cast recognition (SFace, ~10 MB; pairs with backdrop-framing/yunet.onnx).
+    add("face-recognition/**")
     // fork:visualiser - the Beat This! beat grid models (about 11 MB).
     add("beat-tracking/**")
     add("anime-list-mini.json")

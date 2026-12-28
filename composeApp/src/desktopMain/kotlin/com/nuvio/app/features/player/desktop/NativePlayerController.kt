@@ -14,6 +14,7 @@ import java.nio.ByteOrder
 import java.nio.ByteBuffer
 import java.io.File
 import com.nuvio.app.core.storage.DesktopStorage
+import com.nuvio.app.features.player.CapturedVideoFrame
 import com.nuvio.app.features.player.DesktopHudLayout
 import com.nuvio.app.features.player.PlayerControlAddonSubtitleItem
 import com.nuvio.app.features.player.PlayerControlCastItem
@@ -1938,7 +1939,23 @@ internal class NativePlayerController(
                         handle.takeIf { it != 0L }?.let(::applyLoopFile)
                     }
                     if (livePending?.tracePlaybackStart == true && DesktopHostOs.current == DesktopHostOs.WINDOWS) {
-                        DisplayRefreshSwitcher.matchWhenKnown(liveHostViewPtr) {
+                        DisplayRefreshSwitcher.matchWhenKnown(
+                            hostHwnd = liveHostViewPtr,
+                            readIsDolbyVision = {
+                                (decodeTracks { NativePlayerBridge.videoTracksJson(it) }.firstOrNull { it.selected }?.dvProfile ?: 0) > 0
+                            },
+                            isDvDisplaySupported = {
+                                NativePlayerBridge.isDolbyVisionOutputSupported(liveHostViewPtr)
+                            },
+                            readIsDvCandidateOrActive = {
+                                com.nuvio.app.features.player.isDvTunnelCandidateOrActiveJson(
+                                    NativePlayerBridge.dolbyVisionOutputStatusJson(),
+                                )
+                            },
+                            readSpeed = {
+                                handle.takeIf { it != 0L }?.let { runCatching { NativePlayerBridge.speed(it).toDouble() }.getOrNull() } ?: 1.0
+                            },
+                        ) {
                             decodeTracks { NativePlayerBridge.videoTracksJson(it) }.firstOrNull { it.selected }?.fps
                         }
                     }
@@ -2518,6 +2535,25 @@ internal class NativePlayerController(
     }
 
     override val supportsSpeechSpots: Boolean get() = handle != 0L
+
+    override fun captureVideoFrame(maxSide: Int): CapturedVideoFrame? {
+        val current = handle.takeIf { it != 0L } ?: return null
+        val packed = try {
+            NativePlayerBridge.captureVideoFrameRgba(current, maxSide)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (packed.size < 8) return null
+        val header = ByteBuffer.wrap(packed, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+        val width = header.int
+        val height = header.int
+        val expectedBytes = width.toLong() * height.toLong() * 4L
+        if (width <= 0 || height <= 0 || packed.size.toLong() != 8L + expectedBytes) return null
+        val rgba = packed.copyOfRange(8, packed.size)
+        return CapturedVideoFrame(width = width, height = height, rgba = rgba)
+    }
 
     override fun decodeSpeechSpot(startSeconds: Double, durationSeconds: Double): FloatArray? {
         val current = handle.takeIf { it != 0L } ?: return null
@@ -3119,6 +3155,15 @@ internal fun buildDesktopUserMpvOptions(
         // would abort). Windows-only marker — the macOS bridge forwards unknown entries to mpv.
         if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
             add("@nuvio-low-vram=${settings.desktopLowVramMode.name.lowercase()}")
+            if (settings.desktopDolbyVisionOutputEnabled) {
+                add("@nuvio-dv-tunnel=1")
+                if (settings.desktopDolbyVisionPrefer60Hz) {
+                    add("@nuvio-dv-prefer-60hz=1")
+                }
+                if (settings.desktopHdrMode == DesktopHdrMode.AlwaysTonemap) {
+                    add("@nuvio-dv-tonemap-bypass=1")
+                }
+            }
         }
         val useNuvioOptions = settings.desktopMpvConfigMode != DesktopMpvConfigMode.Full
         if (useNuvioOptions) {
@@ -3400,7 +3445,9 @@ internal fun mpvOptionsAllowSourceReplacement(liveOptions: List<String>, nextOpt
     fun instanceLevel(options: List<String>) = options.filterNot { option ->
         option.startsWith(MPV_TRACE_ID_OPTION_PREFIX) ||
             option.startsWith(MPV_INITIAL_START_SECONDS_OPTION_PREFIX) ||
-            option.startsWith("force-media-title=")
+            option.startsWith("force-media-title=") ||
+            option.startsWith("@nuvio-dv-prefer-60hz=") ||
+            option.startsWith("@nuvio-dv-tonemap-bypass=")
     }
     return instanceLevel(liveOptions) == instanceLevel(nextOptions)
 }
@@ -3500,6 +3547,10 @@ internal fun PlayerControlsState.toControlsJson(
         appendJsonField("pauseOverlaySourceEnabled", pauseOverlay.pauseOverlaySourceEnabled)
         append(',')
         appendJsonField("pauseOverlayEnabled", pauseOverlay.pauseOverlayEnabled)
+        append(',')
+        appendJsonField("pauseOverlayXRayEnabled", pauseOverlay.pauseOverlayXRayEnabled)
+        append(',')
+        appendJsonField("pauseOverlayXRayScanning", pauseOverlay.pauseOverlayXRayScanning)
         append(',')
         appendJsonArrayField("pauseOverlayCast", pauseOverlay.pauseOverlayCast) { appendCastItemJson(it) }
         append(',')
@@ -4438,6 +4489,10 @@ private fun StringBuilder.appendCastItemJson(item: PlayerControlCastItem) {
     appendJsonField("role", item.role)
     append(',')
     appendJsonField("photo", hudImage(item.photo))
+    if (item.inScene) {
+        append(',')
+        appendJsonField("inScene", true)
+    }
     append('}')
 }
 

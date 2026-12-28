@@ -71,8 +71,11 @@ import com.nuvio.app.features.debrid.DirectDebridPlaybackResolver
 import com.nuvio.app.features.watchprogress.CurrentDateProvider
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.features.addons.AddonPlayerAction
+import com.nuvio.app.features.tmdb.TmdbMetadataService
 import com.nuvio.app.isDesktop
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.coroutines.delay
@@ -582,6 +585,108 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
         playerStartedAttemptId != playbackAttemptId
     LaunchedEffect(playbackStartInFlight) {
         PluginRepository.setPlaybackStartupHold(playbackStartInFlight)
+    }
+
+    BindPauseOverlayXRayEffect()
+}
+
+private const val XRAY_PAUSE_SETTLE_MS = 180L
+private const val XRAY_POSITION_BUCKET_MS = 500L
+
+@Composable
+private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
+    LaunchedEffect(parentMetaType, parentMetaId, activeSeasonNumber, activeEpisodeNumber) {
+        playerEpisodeCast = emptyList()
+        playerEpisodeGuestStars = emptyList()
+        xraySceneMatches = emptyList()
+        xrayScanInProgress = false
+        xrayLastScannedPositionBucket = -1L
+        val sessionKey = "$parentMetaType:$parentMetaId:${activeSeasonNumber ?: -1}:${activeEpisodeNumber ?: -1}"
+        PlayerXRayRecognizer.resetSession(sessionKey)
+    }
+
+    val xrayEligible = PlayerXRayRecognizer.isSupported &&
+        playerSettingsUiState.desktopPauseOverlayEnabled &&
+        playerSettingsUiState.desktopPauseOverlayXRayEnabled &&
+        !isIptvPlayback &&
+        !isYouTubeVideoPlayback &&
+        !isProviderDiagnosticVideoPlayback &&
+        errorMessage == null
+    val isPausedForXRay = xrayEligible &&
+        !playbackSnapshot.isPlaying &&
+        !playbackSnapshot.isLoading &&
+        !playbackSnapshot.isEnded &&
+        playbackSnapshot.durationMs > 0L
+    val positionBucket = if (isPausedForXRay) {
+        (playbackSnapshot.positionMs / XRAY_POSITION_BUCKET_MS).coerceAtLeast(0L)
+    } else {
+        -1L
+    }
+
+    LaunchedEffect(
+        isPausedForXRay,
+        positionBucket,
+        parentMetaType,
+        parentMetaId,
+        activeSeasonNumber,
+        activeEpisodeNumber,
+        playerMetaCast,
+        playerController,
+    ) {
+        if (!isPausedForXRay) {
+            xrayScanInProgress = false
+            if (xraySceneMatches.isNotEmpty()) xraySceneMatches = emptyList()
+            xrayLastScannedPositionBucket = -1L
+            return@LaunchedEffect
+        }
+        if (positionBucket == xrayLastScannedPositionBucket && xraySceneMatches.isNotEmpty()) {
+            return@LaunchedEffect
+        }
+        val controller = playerController ?: return@LaunchedEffect
+        // Brief settle so quick spacebar taps or seek steps don't trigger a frame grab.
+        delay(XRAY_PAUSE_SETTLE_MS)
+        xrayScanInProgress = true
+        try {
+            val frame = withContext(Dispatchers.Default) { controller.captureVideoFrame(maxSide = 1280) }
+                ?: return@LaunchedEffect
+
+            val season = activeSeasonNumber
+            val episode = activeEpisodeNumber
+            if (isSeries && season != null && episode != null &&
+                playerEpisodeCast.isEmpty() && playerEpisodeGuestStars.isEmpty()
+            ) {
+                val (epCast, epGuests) = TmdbMetadataService.fetchEpisodeCredits(
+                    metaType = parentMetaType,
+                    metaId = parentMetaId,
+                    season = season,
+                    episode = episode,
+                )
+                playerEpisodeCast = epCast
+                playerEpisodeGuestStars = epGuests
+            }
+
+            val candidates = mergeXRayCastCandidates(
+                titleCast = playerMetaCast,
+                episodeCast = playerEpisodeCast,
+                episodeGuestStars = playerEpisodeGuestStars,
+            )
+            if (candidates.isEmpty()) return@LaunchedEffect
+
+            val sessionKey = "$parentMetaType:$parentMetaId:${season ?: -1}:${episode ?: -1}"
+            val matches = PlayerXRayRecognizer.identifyCastInFrame(
+                sessionKey = sessionKey,
+                frame = frame,
+                cast = candidates,
+            )
+            xraySceneMatches = matches
+            xrayLastScannedPositionBucket = positionBucket
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Keep static cast order if frame capture or inference fails.
+        } finally {
+            xrayScanInProgress = false
+        }
     }
 }
 
@@ -1490,11 +1595,20 @@ private fun PlayerScreenRuntime.BindPlayerUiVisibilityEffects() {
 @Composable
 private fun PlayerScreenRuntime.BindPlayerMetadataAndSkipEffects() {
     val animeFillerSettings by com.nuvio.app.features.details.filler.AnimeFillerSettings.state.collectAsState()
-    LaunchedEffect(activeVideoId, activeSeasonNumber, activeEpisodeNumber, parentMetaId, parentMetaType) {
+    LaunchedEffect(
+        activeVideoId,
+        activeSeasonNumber,
+        activeEpisodeNumber,
+        parentMetaId,
+        parentMetaType,
+        playerSettingsUiState.showParentalGuideWarnings,
+    ) {
         parentalWarnings = emptyList()
         showParentalGuide = false
         parentalGuideHasShown = false
         playbackStartedForParentalGuide = false
+
+        if (!playerSettingsUiState.showParentalGuideWarnings) return@LaunchedEffect
 
         val imdbId = resolveParentalGuideImdbId() ?: return@LaunchedEffect
         val guide = ParentalGuideRepository.getParentalGuide(imdbId) ?: return@LaunchedEffect

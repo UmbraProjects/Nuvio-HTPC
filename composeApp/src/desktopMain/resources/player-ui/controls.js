@@ -108,6 +108,7 @@ const pauseSource = document.getElementById("pauseSource");
 const pauseSourceTitle = document.getElementById("pauseSourceTitle");
 const pauseSourceProvider = document.getElementById("pauseSourceProvider");
 const pauseCast = document.getElementById("pauseCast");
+const pauseCastLabel = document.getElementById("pauseCastLabel");
 const pauseCastList = document.getElementById("pauseCastList");
 const pauseProgressTrack = document.getElementById("pauseProgressTrack");
 const pauseProgressFill = document.getElementById("pauseProgressFill");
@@ -133,7 +134,9 @@ const playerVolumeControl = document.getElementById("playerVolumeControl");
 const volumeMuteButton = document.getElementById("volumeMuteButton");
 const controlTooltip = document.getElementById("controlTooltip");
 const actionRow = document.querySelector(".action-row");
+const headerActions = document.querySelector(".header-actions");
 const actionOverflowButton = document.getElementById("actionOverflowButton");
+const fullscreenButton = document.getElementById("fullscreenButton");
 const actionOverflowMenu = document.getElementById("actionOverflowMenu");
 const ultraMenuVolume = document.getElementById("ultraMenuVolume");
 const ultraMenuActions = document.getElementById("ultraMenuActions");
@@ -413,6 +416,8 @@ let state = {
   pauseOverlayDescription: "",
   pauseOverlaySourceEnabled: false,
   pauseOverlayEnabled: true,
+  pauseOverlayXRayEnabled: true,
+  pauseOverlayXRayScanning: false,
   resizeModeLabel: "Fit",
   playbackSpeedLabel: "1x",
   playbackSpeedFineIncrementsEnabled: false,
@@ -1054,6 +1059,7 @@ const parentalWarningKey = warnings =>
 const hideParentalGuide = () => {
   root.classList.remove("parental-visible", "parental-line-visible");
   parentalGuide.setAttribute("aria-hidden", "true");
+  syncHudSurfaceVisible();
   parentalGuideList.querySelectorAll(".parental-guide-row").forEach(row => {
     row.classList.remove("visible");
   });
@@ -1088,6 +1094,7 @@ const renderParentalGuideRows = warnings => {
 const runParentalGuideAnimation = async (warnings, key, runId) => {
   renderParentalGuideRows(warnings);
   parentalGuide.setAttribute("aria-hidden", "false");
+  syncHudSurfaceVisible();
   root.classList.add("parental-visible");
   await animationDelay(300);
   if (runId !== parentalGuideRunId) return;
@@ -1129,6 +1136,7 @@ const runParentalGuideAnimation = async (warnings, key, runId) => {
   await animationDelay(300);
   if (runId !== parentalGuideRunId) return;
   parentalGuide.setAttribute("aria-hidden", "true");
+  syncHudSurfaceVisible();
   parentalGuideCompletedKey = key;
   send("parentalGuideComplete", 0);
 };
@@ -1925,12 +1933,32 @@ const renderPauseCast = () => {
   const cast = (Array.isArray(state.pauseOverlayCast) ? state.pauseOverlayCast : [])
     .filter(member => String(member?.name || "").trim());
   pauseCast.hidden = cast.length === 0;
-  const key = JSON.stringify(cast.map(member => [member.name, member.role, member.photo]));
+  const hasInScene = cast.some(member => Boolean(member.inScene));
+  const scanning = Boolean(state.pauseOverlayXRayScanning) && !hasInScene;
+  pauseCast.classList.toggle("has-in-scene", hasInScene);
+  pauseCast.classList.toggle("xray-scanning", scanning);
+  if (pauseCastLabel) {
+    pauseCastLabel.textContent = hasInScene ? "In scene" : "Cast";
+  }
+  const key = JSON.stringify(cast.map(member => [member.name, member.role, member.photo, Boolean(member.inScene)]));
   if (key === pauseCastRenderKey) return;
   pauseCastRenderKey = key;
-  pauseCastList.replaceChildren(...cast.map(member => {
+  const nodes = [];
+  let sawInScene = false;
+  let insertedDivider = false;
+  for (const member of cast) {
+    const isInScene = Boolean(member.inScene);
+    if (isInScene) {
+      sawInScene = true;
+    } else if (sawInScene && !insertedDivider) {
+      const divider = document.createElement("li");
+      divider.className = "pause-cast-divider";
+      divider.setAttribute("aria-hidden", "true");
+      nodes.push(divider);
+      insertedDivider = true;
+    }
     const row = document.createElement("li");
-    row.className = "pause-cast-member";
+    row.className = isInScene ? "pause-cast-member in-scene" : "pause-cast-member";
     const initials = () => {
       const badge = document.createElement("span");
       badge.className = "pause-cast-photo";
@@ -1950,6 +1978,12 @@ const renderPauseCast = () => {
     } else {
       row.appendChild(initials());
     }
+    if (isInScene) {
+      const sceneBadge = document.createElement("span");
+      sceneBadge.className = "pause-cast-scene-badge";
+      sceneBadge.textContent = "In scene";
+      row.appendChild(sceneBadge);
+    }
     const text = document.createElement("span");
     text.className = "pause-cast-text";
     const name = document.createElement("span");
@@ -1964,8 +1998,9 @@ const renderPauseCast = () => {
       text.appendChild(role);
     }
     row.appendChild(text);
-    return row;
-  }));
+    nodes.push(row);
+  }
+  pauseCastList.replaceChildren(...nodes);
 };
 
 const formatPauseEpisodeInfo = raw => {
@@ -3557,6 +3592,7 @@ const closeContextMenu = () => {
   resetMenuPages();
   clearOpenContextMenuGroups();
   if (contextMenu) contextMenu.hidden = true;
+  if (videoSettingsButton) videoSettingsButton.classList.remove("selected");
   // The menu suppressed chrome auto-hide while open; resume normal fading now.
   renderChrome();
   noteChromeActivity(true);
@@ -4123,6 +4159,11 @@ const DIAGNOSTICS_ROWS = [
     state = { ...state, pauseOverlayEnabled: next };
     send("togglePauseOverlay", next ? 1 : 0);
   }, null, "pauseOverlayEnabled"],
+  ["Scene cast (X-Ray)", null, () => {
+    const next = state.pauseOverlayXRayEnabled === false;
+    state = { ...state, pauseOverlayXRayEnabled: next };
+    send("togglePauseOverlayXRay", next ? 1 : 0);
+  }, null, "pauseOverlayXRayEnabled", true],
 ];
 const buildQuickActionsSection = parent => {
   const group = document.createElement("div");
@@ -4506,6 +4547,7 @@ const openContextMenu = event => {
   clearOpenContextMenuGroups();
   contextMenu.hidden = false;
   contextMenuOpen = true;
+  if (videoSettingsButton) videoSettingsButton.classList.add("selected");
   // Keep the chrome (and cursor) up while the menu is open so the fade timer can't
   // collapse the submenus mid-interaction.
   clearChromeAutoHideTimer();
@@ -4537,7 +4579,7 @@ const openContextMenu = event => {
 
 root.addEventListener("contextmenu", openContextMenu);
 document.addEventListener("pointerdown", event => {
-  if (!contextMenuOpen || event.target.closest("#contextMenu")) return;
+  if (!contextMenuOpen || event.target.closest("#contextMenu") || event.target.closest("#videoSettingsButton")) return;
   // Dismissing the context menu is the complete action for this pointer gesture. Without this
   // one-shot guard, the click generated after pointerup reaches the video surface and toggles
   // playback as an unintended second action.
@@ -6914,11 +6956,13 @@ window.nuvioIptvDigit = digit => {
   iptvDigits += String(Math.max(0, Math.min(9, Number(digit) || 0)));
   iptvNumber.textContent = iptvDigits;
   iptvNumber.classList.add("visible");
+  syncHudSurfaceVisible();
   clearTimeout(iptvDigitsTimer);
   iptvDigitsTimer = setTimeout(() => {
     const number = Number(iptvDigits);
     iptvDigits = "";
     iptvNumber.classList.remove("visible");
+    syncHudSurfaceVisible();
     if (number > 0) send("iptvChannelNumber", number);
   }, 1400);
 };
@@ -7236,6 +7280,12 @@ const renderChrome = () => {
   setVisible(episodeNotch, Boolean(state.showEpisodes));
   renderPartyChrome(isChromeHidden, pictureInPictureActive);
   renderPartyUnread();
+  syncHudSurfaceVisible({
+    isChromeHidden,
+    showError,
+    showOpening,
+    showBuffering,
+  });
   const sourceNotchPosition = ["left", "hidden"].includes(state.sourceNotchPosition)
     ? state.sourceNotchPosition
     : "right";
@@ -7255,15 +7305,28 @@ const renderChrome = () => {
   if (toggleIcon) {
     setIconHref(toggleIcon, isPlaying ? "#icon-pause" : "#icon-play");
   }
-  lockButton.setAttribute("aria-label", state.isLocked ? state.unlockLabel : state.lockLabel);
+  const lockButtonLabel = (state.isLocked ? state.unlockLabel : state.lockLabel) || (state.isLocked ? "Unlock controls" : "Lock controls");
+  lockButton.setAttribute("aria-label", lockButtonLabel);
+  lockButton.dataset.tooltip = lockButtonLabel;
   setIconHref(lockIcon, state.isLocked ? "#icon-lock-open" : "#icon-lock");
   backButton.setAttribute("aria-label", state.closeLabel || "Close player");
+  const sourcesButtonLabel = state.sourcesLabel || "Sources";
+  sourcesButton.setAttribute("aria-label", sourcesButtonLabel);
+  sourcesButton.dataset.tooltip = sourcesButtonLabel;
+  sourcesButton.classList.toggle("selected", activeModal === "sources");
+  const episodesButtonLabel = state.episodesLabel || "Episodes";
+  episodesButton.setAttribute("aria-label", episodesButtonLabel);
+  episodesButton.dataset.tooltip = episodesButtonLabel;
+  episodesButton.classList.toggle("selected", activeModal === "episodes");
   const submitIntroButtonLabel = state.submitIntroLabel || "Submit Intro";
   submitIntroButton.setAttribute("aria-label", submitIntroButtonLabel);
   // The action-row tooltip text is snapshotted into dataset.tooltip at load, so refresh it here
   // too or the hover tooltip keeps the pre-localised label.
   submitIntroButton.dataset.tooltip = submitIntroButtonLabel;
-  videoSettingsButton.setAttribute("aria-label", state.videoSettingsLabel || "Video settings");
+  const videoSettingsButtonLabel = state.videoSettingsLabel || "Video settings";
+  videoSettingsButton.setAttribute("aria-label", videoSettingsButtonLabel);
+  videoSettingsButton.dataset.tooltip = videoSettingsButtonLabel;
+  videoSettingsButton.classList.toggle("selected", contextMenuOpen);
   const pictureInPictureLabel = state.pictureInPictureActive
     ? hudText("player_hud_exit_picture_in_picture", "Exit picture in picture")
     : (state.pictureInPictureLabel || "Picture in picture");
@@ -7778,9 +7841,11 @@ const showVolumePill = () => {
     volumePillIcon.setAttribute("href", volumeIconHref());
   }
   volumePill.classList.add("visible");
+  syncHudSurfaceVisible();
   window.clearTimeout(volumePillHideTimer);
   volumePillHideTimer = window.setTimeout(() => {
     volumePill.classList.remove("visible");
+    syncHudSurfaceVisible();
   }, 900);
 };
 
@@ -7919,6 +7984,7 @@ const hidePlaybackInfoPanel = () => {
   if (!playbackInfoPanel) return;
   playbackInfoPanel.classList.remove("visible");
   playbackInfoPanel.setAttribute("aria-hidden", "true");
+  syncHudSurfaceVisible();
 };
 
 // Called from renderChrome (i.e. on every position tick), so every DOM write is behind a
@@ -7957,6 +8023,7 @@ const renderPlaybackInfoPanel = () => {
   playbackInfoShownSession = playbackInfo.session;
   playbackInfoPanel.classList.add("visible");
   playbackInfoPanel.setAttribute("aria-hidden", "false");
+  syncHudSurfaceVisible();
   window.clearTimeout(playbackInfoHideTimer);
   playbackInfoHideTimer = window.setTimeout(hidePlaybackInfoPanel, PLAYBACK_INFO_HOLD_MS);
 };
@@ -7973,6 +8040,7 @@ window.nuvioShowScoreCard = card => {
   if (scoreCardEl) {
     scoreCardEl.remove();
     scoreCardEl = null;
+    syncHudSurfaceVisible();
   }
   if (!card || typeof card !== "object") return;
   const look = card.look === "BigFlash" && card.favourite ? "flash" : (card.look === "Ticker" ? "ticker" : "corner");
@@ -8034,6 +8102,7 @@ window.nuvioShowScoreCard = card => {
   }
   document.body.appendChild(el);
   scoreCardEl = el;
+  syncHudSurfaceVisible();
   window.requestAnimationFrame(() => {
     el.style.opacity = "1";
     el.style.transform = look === "flash" ? "scale(1)" : "translateY(0)";
@@ -8046,6 +8115,7 @@ window.nuvioShowScoreCard = card => {
       if (scoreCardEl === el) {
         el.remove();
         scoreCardEl = null;
+        syncHudSurfaceVisible();
       }
     }, 300);
   }, hold);
@@ -8238,10 +8308,12 @@ window.nuvioShowPresetPill = (title, value, durationMs) => {
   if (presetPillTitle) presetPillTitle.textContent = String(title == null ? "" : title);
   if (presetPillValue) presetPillValue.textContent = String(value == null ? "" : value);
   presetPill.classList.add("visible");
+  syncHudSurfaceVisible();
   window.clearTimeout(presetPillHideTimer);
   const holdMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 1400;
   presetPillHideTimer = window.setTimeout(() => {
     presetPill.classList.remove("visible");
+    syncHudSurfaceVisible();
   }, holdMs);
 };
 
@@ -8262,17 +8334,25 @@ const showControlTooltip = button => {
   // tooltip instead: "Aspect ratio - Fit".
   const folded = Boolean(actionOverflowMenu && actionOverflowMenu.contains(button));
   // The ultra popover lays the folded icons out in a row, so the overhead placement works there;
-  // only the vertical strip needs the beside variant.
+  // only the vertical strip needs the beside variant. Header buttons sit at the top edge, so their
+  // tooltip drops underneath instead.
   const beside = folded && !root.classList.contains("ultra-hud");
+  const below = Boolean(!folded && headerActions && headerActions.contains(button));
   const value = folded ? actionValueLabel(button) : "";
   controlTooltip.classList.toggle("tooltip-beside", beside);
-  controlTooltip.textContent = value ? `${label} - ${value}` : label;
+  controlTooltip.classList.toggle("tooltip-below", below);
+  controlTooltip.textContent = value && value.toLowerCase() !== label.toLowerCase()
+    ? `${label} - ${value}`
+    : label;
   if (beside) {
     // Stacked icons sit directly above one another, so an overhead tooltip would cover the
     // neighbour. Anchor it to the strip's left edge, centred on the hovered icon.
     const menuRect = actionOverflowMenu.getBoundingClientRect();
     controlTooltip.style.left = `${menuRect.left - rootRect.left - 8 * tooltipScale}px`;
     controlTooltip.style.top = `${buttonRect.top - rootRect.top + buttonRect.height / 2}px`;
+  } else if (below) {
+    controlTooltip.style.left = `${Math.max(70, Math.min(rootRect.width - 70, buttonRect.left - rootRect.left + buttonRect.width / 2))}px`;
+    controlTooltip.style.top = `${buttonRect.bottom - rootRect.top + 8 * tooltipScale}px`;
   } else {
     controlTooltip.style.left = `${Math.max(70, Math.min(rootRect.width - 70, buttonRect.left - rootRect.left + buttonRect.width / 2))}px`;
     controlTooltip.style.top = `${buttonRect.top - rootRect.top - 8 * tooltipScale}px`;
@@ -8280,23 +8360,27 @@ const showControlTooltip = button => {
   controlTooltip.hidden = false;
 };
 
-if (actionRow && controlTooltip) {
-  actionRow.querySelectorAll("button").forEach(button => {
+const bindControlTooltipContainer = container => {
+  if (!container || !controlTooltip) return;
+  container.querySelectorAll("button").forEach(button => {
     button.dataset.tooltip = button.getAttribute("title") || button.getAttribute("aria-label") || "";
     button.removeAttribute("title");
   });
-  actionRow.addEventListener("pointerover", event => {
+  container.addEventListener("pointerover", event => {
     const button = event.target.closest("button");
-    if (!button || !actionRow.contains(button)) return;
+    if (!button || !container.contains(button)) return;
     showControlTooltip(button);
   });
-  actionRow.addEventListener("pointerout", event => {
+  container.addEventListener("pointerout", event => {
     const button = event.target.closest("button");
     if (!button || button.contains(event.relatedTarget)) return;
     hideControlTooltip();
   });
-  actionRow.addEventListener("pointerleave", hideControlTooltip);
-}
+  container.addEventListener("pointerleave", hideControlTooltip);
+};
+
+bindControlTooltipContainer(actionRow);
+bindControlTooltipContainer(headerActions);
 
 /* ---------------------------------------------------------------------------------------------
    Action-row overflow.
@@ -8412,10 +8496,14 @@ function syncActionRowOverflow() {
   // content, so with the tools still parked in the ultra popover this reads as the bare toggle,
   // and deciding on it folded everything into a one-icon strip on every ultra -> minimal switch.
   const availableBefore = actionRow.clientWidth;
+  const fullscreenVisible = Boolean(
+    fullscreenButton && !fullscreenButton.hidden && !fullscreenButton.classList.contains("user-hidden"),
+  );
   const signature = [
     Math.round(availableBefore),
     appliedCombinedUserScale,
     root.className,
+    fullscreenVisible ? "1" : "0",
     overflowCapableActions.map(button => (button.hidden || button.classList.contains("user-hidden") ? "0" : "1")).join(""),
   ].join("|");
   if (signature === appliedActionOverflowSignature) return;
@@ -8429,12 +8517,18 @@ function syncActionRowOverflow() {
   // content-independent so this equals availableBefore there, while a hugging pill row now reads
   // its natural width, or the squeezed width when the window is too narrow for it.
   const available = actionRow.clientWidth;
-  const gap = parseFloat(window.getComputedStyle(actionRow).columnGap) || 0;
-  // offsetParent covers #episodesButton, which base CSS keeps display:none outside legacy.
+  const rowStyle = window.getComputedStyle(actionRow);
+  const gap = parseFloat(rowStyle.columnGap) || 0;
+  const rowPadding = (parseFloat(rowStyle.paddingLeft) || 0) + (parseFloat(rowStyle.paddingRight) || 0);
+  // offsetParent skips any button hidden by CSS (e.g. .user-hidden or .iptv-live).
   const items = overflowCapableActions.filter(button => !button.hidden && button.offsetParent);
   const widths = new Map(items.map(button => [button, button.offsetWidth]));
   const natural = items.reduce((total, button) => total + widths.get(button), 0)
     + gap * Math.max(0, items.length - 1);
+  const pinnedWidth = fullscreenButton && !fullscreenButton.hidden && fullscreenButton.offsetParent
+    ? fullscreenButton.offsetWidth + (items.length ? gap : 0)
+    : 0;
+  const availableForItems = Math.max(0, available - rowPadding - pinnedWidth);
 
   // Ultra layout: the toggle is the options button, so every tool folds behind it regardless of
   // how much room the row has. The popover is what the user opens on purpose, not a spill-over.
@@ -8443,13 +8537,13 @@ function syncActionRowOverflow() {
     return;
   }
 
-  if (natural <= available) {
+  if (natural <= availableForItems) {
     setActionOverflowOpen(false);
     actionOverflowButton.hidden = true;
     return;
   }
 
-  const budget = available - actionOverflowButton.offsetWidth - gap;
+  const budget = availableForItems - actionOverflowButton.offsetWidth - gap;
   const kept = new Set();
   let used = 0;
   const byPriority = items.slice().sort((a, b) => (
@@ -8538,6 +8632,60 @@ const revealChromeForPlaybackInteraction = () => {
   state = { ...state, controlsVisible: true };
   renderChrome();
   send("revealChrome", 0);
+};
+window.nuvioRevealHudForDv = revealChromeForPlaybackInteraction;
+
+// Report whether ANY WebView2 HUD surface (chrome, modals, pills, toasts, cards) is visually
+// rendered over the video so Windows TV-led Dolby Vision skips WGC copies during idle playback
+// and composites immediately whenever any HUD element appears.
+var lastHudChromeState = {
+  isChromeHidden: false,
+  showError: false,
+  showOpening: false,
+  showBuffering: false,
+};
+function syncHudSurfaceVisible(chromeState) {
+  if (chromeState) lastHudChromeState = chromeState;
+  if (!lastHudChromeState || isHeroTrailerSurface || state.heroTrailerMode) return;
+  const pauseOverlayShown = Boolean(
+    pauseMetadataOverlay && pauseMetadataOverlay.classList.contains("visible"),
+  );
+  const skipPromptShown = Boolean(state.skipPromptVisible && !state.skipPromptDismissed);
+  const skipToastShown = Boolean(state.skipSubmitToastVisible) && !skipPromptShown;
+  const nextEpisodeShown = Boolean(state.nextEpisodeVisible);
+  const volumePillShown = Boolean(volumePill && volumePill.classList.contains("visible"));
+  const presetPillShown = Boolean(presetPill && presetPill.classList.contains("visible"));
+  const playbackInfoShown = Boolean(playbackInfoPanel && playbackInfoPanel.classList.contains("visible"));
+  const partyPillShown = Boolean(partyPill && partyPill.classList.contains("visible"));
+  const colorGradeShown = Boolean(colorGradePanel && colorGradePanel.classList.contains("visible"));
+  const iptvNumberShown = Boolean(iptvNumber && iptvNumber.classList.contains("visible"));
+  const parentalGuideShown = Boolean(parentalGuide && parentalGuide.getAttribute("aria-hidden") === "false");
+  const scoreCardShown = Boolean(scoreCardEl);
+  const choiceCardShown = Boolean(choiceCardEl);
+  const hudSurfaceVisible = Boolean(
+    !lastHudChromeState.isChromeHidden ||
+    lastHudChromeState.showError ||
+    lastHudChromeState.showOpening ||
+    lastHudChromeState.showBuffering ||
+    pauseOverlayShown ||
+    state.postShowInput ||
+    skipPromptShown ||
+    skipToastShown ||
+    nextEpisodeShown ||
+    volumePillShown ||
+    presetPillShown ||
+    playbackInfoShown ||
+    partyPillShown ||
+    colorGradeShown ||
+    iptvNumberShown ||
+    parentalGuideShown ||
+    scoreCardShown ||
+    choiceCardShown,
+  );
+  if (hudSurfaceVisible !== window.__nuvioLastHudSurfaceVisible) {
+    window.__nuvioLastHudSurfaceVisible = hudSurfaceVisible;
+    send("hudSurfaceVisible", hudSurfaceVisible ? 1 : 0);
+  }
 };
 
 const clearPressedButton = () => {
@@ -8642,6 +8790,25 @@ document.querySelectorAll("[data-command]").forEach(button => {
     }
     if (command === "resize") {
       cycleAspectFromControls();
+      return;
+    }
+    if (command === "videoSettings") {
+      if (contextMenuOpen) {
+        closeContextMenu();
+        return;
+      }
+      if (lastHudInput === "keyboard") {
+        window.nuvioOpenPlayerMenu();
+        return;
+      }
+      const rect = button.getBoundingClientRect();
+      openContextMenu({
+        button: 2,
+        clientX: rect.left,
+        clientY: rect.bottom + 8,
+        preventDefault() {},
+        stopPropagation() {},
+      });
       return;
     }
     if (command === "iptvChannels") {

@@ -29,6 +29,9 @@ $missing = @{}   # missing dll -> list of importers
 $seen = @{}
 $queue = [System.Collections.Generic.Queue[string]]::new()
 foreach ($root in 'player_bridge.dll', 'libmpv-2.dll') { $queue.Enqueue($root.ToLowerInvariant()) }
+foreach ($opt in 'nuvio_dv_tunnel.dll') {
+    if ($shipped.ContainsKey($opt)) { $queue.Enqueue($opt) }
+}
 
 while ($queue.Count -gt 0) {
     $name = $queue.Dequeue()

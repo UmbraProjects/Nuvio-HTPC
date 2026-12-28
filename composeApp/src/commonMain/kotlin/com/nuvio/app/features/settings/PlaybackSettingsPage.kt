@@ -1104,6 +1104,17 @@ private fun PlaybackSettingsSection(
                         onCheckedChange = PlayerSettingsRepository::setShowLoadingOverlay,
                     )
                     SettingsGroupDivider(isTablet = isTablet)
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.settings_playback_show_parental_guide),
+                        description = stringResource(Res.string.settings_playback_show_parental_guide_description),
+                        checked = autoPlayPlayerSettings.showParentalGuideWarnings,
+                        isTablet = isTablet,
+                        modifier = Modifier.settingsScrollAnchor(
+                            SettingsScrollAnchor.searchKey("x-playback-show-parental-guide"),
+                        ),
+                        onCheckedChange = PlayerSettingsRepository::setShowParentalGuideWarnings,
+                    )
+                    SettingsGroupDivider(isTablet = isTablet)
                     if (isDesktop) {
                         val doubleClickAction by com.nuvio.app.features.player.PlayerDoubleClick.action.collectAsStateWithLifecycle()
                         SettingsChoiceRow(
@@ -1420,6 +1431,25 @@ private fun PlaybackSettingsSection(
                             modifier = Modifier.settingsScrollAnchor(SettingsScrollAnchor.HdrMode),
                             onSelected = PlayerSettingsRepository::setDesktopHdrMode,
                         )
+                        SettingsGroupDivider(isTablet = isTablet)
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_playback_desktop_dolby_vision_output),
+                            description = stringResource(Res.string.settings_playback_desktop_dolby_vision_output_desc),
+                            checked = autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled,
+                            isTablet = isTablet,
+                            onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionOutputEnabled,
+                            modifier = Modifier.settingsScrollAnchor(SettingsScrollAnchor.DolbyVisionOutput),
+                        )
+                        if (autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled) {
+                            SettingsGroupDivider(isTablet = isTablet)
+                            SettingsSwitchRow(
+                                title = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz),
+                                description = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz_desc),
+                                checked = autoPlayPlayerSettings.desktopDolbyVisionPrefer60Hz,
+                                isTablet = isTablet,
+                                onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionPrefer60Hz,
+                            )
+                        }
                         SettingsGroupDivider(isTablet = isTablet)
                         SettingsSwitchRow(
                             title = stringResource(Res.string.settings_playback_desktop_inverse_tone_mapping),
@@ -2723,6 +2753,16 @@ private fun PlaybackSettingsSection(
                         checked = autoPlayPlayerSettings.desktopPauseOverlaySourceEnabled,
                         isTablet = isTablet,
                         onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlaySourceEnabled,
+                    )
+                    SettingsGroupDivider(isTablet = isTablet)
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.settings_playback_pause_overlay_xray),
+                        description = stringResource(
+                            Res.string.settings_playback_pause_overlay_xray_description,
+                        ),
+                        checked = autoPlayPlayerSettings.desktopPauseOverlayXRayEnabled,
+                        isTablet = isTablet,
+                        onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlayXRayEnabled,
                     )
                 }
             }

@@ -100,6 +100,13 @@ object TmdbMetadataService {
      */
     private val episodeFetchLocks = mutableMapOf<String, Mutex>()
     private val episodeCacheMutex = Mutex()
+    private val episodeCreditsCache =
+        object : LinkedHashMap<String, Pair<List<MetaPerson>, List<MetaPerson>>>(32, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Pair<List<MetaPerson>, List<MetaPerson>>>?,
+            ): Boolean = size > 32
+        }
+    private val episodeCreditsCacheMutex = Mutex()
 
     private suspend fun episodeFetchLock(key: String): Mutex =
         episodeCacheMutex.withLock { episodeFetchLocks.getOrPut(key) { Mutex() } }
@@ -1204,6 +1211,52 @@ object TmdbMetadataService {
             seasonNumbers = seasons,
             language = settings.language,
         )
+    }
+
+    /**
+     * Fetches episode-specific cast and guest stars from TMDB (`tv/{id}/season/{s}/episode/{e}/credits`)
+     * for pause-overlay scene cast recognition. Cached in memory per episode; returns empty lists when
+     * TMDB is disabled, unconfigured, or the request fails.
+     */
+    suspend fun fetchEpisodeCredits(
+        metaType: String,
+        metaId: String,
+        season: Int,
+        episode: Int,
+    ): Pair<List<MetaPerson>, List<MetaPerson>> {
+        if (normalizeMetaType(metaType) != "tv" || season < 0 || episode <= 0) {
+            return emptyList<MetaPerson>() to emptyList()
+        }
+        val settings = TmdbSettingsRepository.snapshot()
+        if (!settings.enabled || !settings.hasApiKey) {
+            return emptyList<MetaPerson>() to emptyList()
+        }
+        val tmdbId = TmdbService.ensureTmdbId(metaId, "tv")?.toIntOrNull()
+            ?: return emptyList<MetaPerson>() to emptyList()
+        val normalizedLanguage = normalizeTmdbLanguage(settings.language)
+        val cacheKey = "$tmdbId:$season:$episode:$normalizedLanguage"
+        episodeCreditsCacheMutex.withLock { episodeCreditsCache[cacheKey] }?.let { return it }
+
+        val response = fetch<TmdbEpisodeCreditsResponse>(
+            endpoint = "tv/$tmdbId/season/$season/episode/$episode/credits",
+            query = mapOf("language" to normalizedLanguage),
+        ) ?: return emptyList<MetaPerson>() to emptyList()
+
+        fun List<TmdbCastMember>.toMetaPeople(): List<MetaPerson> =
+            sortedBy { it.order ?: Int.MAX_VALUE }
+                .mapNotNull { member ->
+                    val name = member.name?.trim()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                    MetaPerson(
+                        name = name,
+                        role = member.character?.trim()?.takeIf(String::isNotBlank),
+                        photo = buildImageUrl(member.profilePath, "w185"),
+                        tmdbId = member.id,
+                    )
+                }
+
+        val parsed = response.cast.toMetaPeople() to response.guestStars.toMetaPeople()
+        episodeCreditsCacheMutex.withLock { episodeCreditsCache[cacheKey] = parsed }
+        return parsed
     }
 
     suspend fun enrichMeta(
@@ -2999,6 +3052,12 @@ private data class TmdbCreator(
 private data class TmdbCreditsResponse(
     val cast: List<TmdbCastMember> = emptyList(),
     val crew: List<TmdbCrewMember> = emptyList(),
+)
+
+@Serializable
+private data class TmdbEpisodeCreditsResponse(
+    val cast: List<TmdbCastMember> = emptyList(),
+    @SerialName("guest_stars") val guestStars: List<TmdbCastMember> = emptyList(),
 )
 
 /** Most people a series keeps from aggregate_credits, by episode count; long runs list over a thousand. */

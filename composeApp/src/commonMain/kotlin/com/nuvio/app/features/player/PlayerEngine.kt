@@ -56,6 +56,14 @@ interface PlayerEngineController {
 
     /** Average bytes per second of the playing source, when known. */
     fun sourceBytesPerSecond(): Double? = null
+
+    /**
+     * Captures the currently displayed video frame (without OSD/subtitles), downscaled to fit
+     * [maxSide] px in RGBA_8888, for pause-overlay scene cast recognition. Blocking; null when
+     * unsupported or no video frame is rendered yet.
+     */
+    fun captureVideoFrame(maxSide: Int = 640): CapturedVideoFrame? = null
+
     fun configureIosVideoOutput(settings: PlayerSettingsUiState) {}
 
     /**
@@ -284,7 +292,10 @@ data class PlayerPauseOverlayState(
     val pauseOverlaySourceEnabled: Boolean = false,
     // Off (Settings, or the right-click menu's Quick actions): the card never appears.
     val pauseOverlayEnabled: Boolean = true,
-    // Top-billed cast for the pause overlay's top-left block; empty hides it.
+    // Opt-in on-pause face recognition that surfaces actors currently on screen first.
+    val pauseOverlayXRayEnabled: Boolean = true,
+    val pauseOverlayXRayScanning: Boolean = false,
+    // Top-billed cast for the pause overlay's bottom cast dock; empty hides it.
     val pauseOverlayCast: List<PlayerControlCastItem> = emptyList(),
 )
 
@@ -798,11 +809,19 @@ data class PlayerControlEpisodeItem(
     val fillerLabel: String = "",
 )
 
+/** A captured RGBA_8888 video frame from the active player for on-demand analysis. */
+class CapturedVideoFrame(
+    val width: Int,
+    val height: Int,
+    val rgba: ByteArray,
+)
+
 /** A cast member on the desktop pause overlay. [photo] is a portrait URL, blank when unknown. */
 data class PlayerControlCastItem(
     val name: String = "",
     val role: String = "",
     val photo: String = "",
+    val inScene: Boolean = false,
 )
 
 data class PlayerControlAddonSubtitleItem(

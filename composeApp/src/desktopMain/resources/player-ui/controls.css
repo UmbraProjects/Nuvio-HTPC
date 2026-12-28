@@ -2736,6 +2736,9 @@ button svg * {
 .control-tooltip.tooltip-beside {
   transform: translate(-100%, -50%);
 }
+.control-tooltip.tooltip-below {
+  transform: translate(-50%, 0);
+}
 
 .action-pill {
   max-width: 100%;
@@ -2752,7 +2755,6 @@ button svg * {
 
 .desktop-control-row .action { padding: 10px; }
 .desktop-control-row .action span { display: none; }
-#episodesButton { display: none !important; }
 
 .desktop-control-row .action svg { width: 24px; height: 24px; }
 
@@ -4414,8 +4416,7 @@ svg {
   box-shadow: 0 5px 16px rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.16);
 }
 
-/* Desktop clock replaces the mobile lock and close buttons. */
-#lockButton,
+/* Desktop clock replaces the mobile close button; lock and video settings stay beside it. */
 #backButton { display: none !important; }
 .header-actions { margin-right: 220px; }
 .player-clock {
@@ -4513,7 +4514,6 @@ svg {
 .player.source-notch-left .source-notch:hover::after {
   box-shadow: 5px 0 16px rgba(0,0,0,.28), inset -1px 0 0 rgba(255,255,255,.16);
 }
-#sourcesButton { display: none !important; }
 
 /* Keep desktop sheets visually separated from the video beneath them. */
 #episodesModal .track-panel.wide { border-radius: 0 0 18px 18px; }
@@ -4969,8 +4969,6 @@ svg {
   padding: 8px 10px;
 }
 .player.legacy-hud .desktop-control-row .action span { display: block; }
-.player.legacy-hud #sourcesButton,
-.player.legacy-hud #episodesButton { display: flex !important; }
 .player.legacy-hud .timeline-time {
   padding: 4px 9px;
   border: 1px solid rgba(255,255,255,.20);
@@ -5424,6 +5422,63 @@ svg {
   color: rgba(255, 255, 255, .68);
   font-size: calc(var(--user-scale) * 13px);
   line-height: 1.25;
+}
+.pause-cast.has-in-scene .pause-cast-label {
+  color: rgba(255, 255, 255, .92);
+}
+.pause-cast.xray-scanning .pause-cast-label {
+  animation: pauseCastXRayPulse 1.4s ease-in-out infinite;
+}
+@keyframes pauseCastXRayPulse {
+  0%, 100% { opacity: .45; }
+  50% { opacity: .92; }
+}
+.pause-cast-member.in-scene {
+  border-color: rgba(255, 255, 255, .44);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, .14),
+    0 calc(var(--user-scale) * 8px) calc(var(--user-scale) * 24px) rgba(0, 0, 0, .48);
+}
+.pause-cast-scene-badge {
+  position: absolute;
+  top: calc(var(--user-scale) * 9px);
+  left: calc(var(--user-scale) * 9px);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--user-scale) * 5px);
+  padding: calc(var(--user-scale) * 4px) calc(var(--user-scale) * 8px);
+  border-radius: 999px;
+  background: rgba(10, 10, 14, .76);
+  border: 1px solid rgba(255, 255, 255, .24);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #fff;
+  font-size: calc(var(--user-scale) * 10px);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.pause-cast-scene-badge::before {
+  content: "";
+  width: calc(var(--user-scale) * 6px);
+  height: calc(var(--user-scale) * 6px);
+  border-radius: 50%;
+  background: #6ee7b7;
+  box-shadow: 0 0 6px rgba(110, 231, 183, .75);
+}
+.pause-cast-divider {
+  flex: 0 0 1px;
+  align-self: stretch;
+  margin: calc(var(--user-scale) * 14px) calc(var(--user-scale) * 4px);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, .24) 22%,
+    rgba(255, 255, 255, .24) 78%,
+    rgba(255, 255, 255, 0) 100%
+  );
 }
 .pause-logo {
   width: min(calc(var(--user-scale) * 768px), 68vw);
@@ -6222,7 +6277,6 @@ svg {
 .ultra-gear-glyph { display: none !important; }
 .player.ultra-hud .action-overflow-toggle > svg:not(.ultra-gear-glyph) { display: none !important; }
 .player.ultra-hud .ultra-gear-glyph { display: block !important; }
-.player:not(.ultra-hud) #fullscreenButton { display: none !important; }
 .player.ultra-hud .desktop-control-row > .action-row > .action {
   padding: calc(var(--user-scale) * var(--control-icon-scale) * 8px);
 }
@@ -7192,7 +7246,6 @@ svg {
 .player.iptv-live #duration,
 .player.iptv-live #minimalTimeSeparator,
 .player.iptv-live #episodeNotch,
-.player.iptv-live #sourcesButton,
 .player.iptv-live #episodesButton,
 .player.iptv-live #submitIntroButton,
 .player.iptv-live #nextEpisodeCard {

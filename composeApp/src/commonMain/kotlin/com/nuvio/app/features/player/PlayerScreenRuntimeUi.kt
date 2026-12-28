@@ -487,17 +487,25 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
             pauseOverlayDescription = activePauseDescription.orEmpty(),
             pauseOverlaySourceEnabled = playerSettingsUiState.desktopPauseOverlaySourceEnabled,
             pauseOverlayEnabled = playerSettingsUiState.desktopPauseOverlayEnabled,
-            pauseOverlayCast = remember(playerMetaCast) {
-                playerMetaCast
-                    .filter { it.name.isNotBlank() }
-                    .take(PauseOverlayCastLimit)
-                    .map { person ->
-                        PlayerControlCastItem(
-                            name = person.name,
-                            role = person.role.orEmpty(),
-                            photo = person.photo.orEmpty(),
-                        )
-                    }
+            pauseOverlayXRayEnabled = playerSettingsUiState.desktopPauseOverlayXRayEnabled,
+            pauseOverlayXRayScanning = xrayScanInProgress,
+            pauseOverlayCast = remember(
+                playerMetaCast,
+                playerEpisodeCast,
+                playerEpisodeGuestStars,
+                xraySceneMatches,
+            ) {
+                val candidates = mergeXRayCastCandidates(
+                    titleCast = playerMetaCast,
+                    episodeCast = playerEpisodeCast,
+                    episodeGuestStars = playerEpisodeGuestStars,
+                )
+                buildPauseOverlayCastItems(
+                    titleCast = playerMetaCast,
+                    candidatePool = candidates,
+                    sceneMatches = xraySceneMatches,
+                    limit = PauseOverlayCastLimit,
+                )
             },
         ),
         resizeModeLabel = stringResource(resizeMode.labelRes),
@@ -733,7 +741,7 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
                     playerSettingsUiState.introDbApiKey.isNotBlank()
                 ) &&
             !activeSubmitIntroImdbId().isNullOrBlank(),
-        showVideoSettings = isIos,
+        showVideoSettings = isIos || isDesktop,
         showSources = activeVideoId != null && (!isIptvPlayback || iptvStreamItems.isNotEmpty()),
         showEpisodes = (isSeries && !isIptvPlayback) || (youTubeVideo && youTubeRelated.isNotEmpty()),
         // A YouTube tab video's picture and sound are two streams another player would not be handed together.
@@ -1816,6 +1824,7 @@ private fun PlayerScreenRuntime.handlePlayerControlsEvent(type: String, value: D
             .takeIf { it.isNotBlank() }?.let(::copyPlainTextToClipboard)
         "toggleMpvDiagnostics" -> playerController?.setDiagnosticsOverlayEnabled(value != 0.0)
         "togglePauseOverlay" -> PlayerSettingsRepository.setDesktopPauseOverlayEnabled(value != 0.0)
+        "togglePauseOverlayXRay" -> PlayerSettingsRepository.setDesktopPauseOverlayXRayEnabled(value != 0.0)
         "toggleStreamFailover" -> {
             val enabled = value != 0.0
             PlayerSettingsRepository.setStreamFailoverEnabled(enabled)
