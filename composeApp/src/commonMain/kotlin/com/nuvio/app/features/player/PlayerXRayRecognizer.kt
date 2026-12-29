@@ -10,6 +10,8 @@ import com.nuvio.app.features.details.MetaPerson
 internal data class XRayCastMatch(
     val key: String,
     val score: Float,
+    /** Which of the server's cards stands for them (Online mode), or -1. */
+    val card: Int = -1,
 )
 
 /**
@@ -87,6 +89,7 @@ internal fun buildPauseOverlayCastItems(
             role = person.role.orEmpty(),
             photo = person.photo.orEmpty(),
             inScene = true,
+            card = match.card,
         )
         if (result.size >= limit) return result
     }

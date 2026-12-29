@@ -537,6 +537,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
                     limit = PauseOverlayCastLimit,
                 )
             },
+            pauseOverlayXRayPanel = remember(xrayAnswer) { xrayAnswer?.panelJson().orEmpty() },
+            pauseOverlayXRayNote = xrayAnswer?.takeIf { it.cards.isEmpty() }?.heading.orEmpty(),
         ),
         resizeModeLabel = stringResource(resizeMode.labelRes),
         playbackSpeedLabel = formatPlaybackSpeedLabel(playbackSnapshot.playbackSpeed),
@@ -1874,6 +1876,11 @@ private fun PlayerScreenRuntime.handlePlayerControlsEvent(type: String, value: D
                 controlsVisible = false
                 xrayManualScanRequestToken += 1L
             }
+        }
+        // A button on one of Online X-Ray's cards, such as "That's not them": the next scan takes it to the server.
+        "pressXRayButton" -> xrayAnswer?.button(value.toInt())?.let { button ->
+            xrayPressedButton = button
+            xrayManualScanRequestToken += 1L
         }
         "toggleStreamFailover" -> {
             val enabled = value != 0.0

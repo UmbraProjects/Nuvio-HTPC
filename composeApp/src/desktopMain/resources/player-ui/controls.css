@@ -1701,9 +1701,11 @@ button svg * {
   opacity: 1;
   transition-duration: 220ms;
 }
-.pause-metadata-overlay.visible .pause-xray-button {
+.pause-metadata-overlay.visible .pause-xray-button,
+.pause-metadata-overlay.visible .pause-cast-member.opens {
   pointer-events: auto;
 }
+.pause-cast-member.opens { cursor: pointer; }
 
 .pause-metadata-content {
   flex: 1 1 auto;
@@ -3846,6 +3848,112 @@ button:focus-visible,
   line-height: 1.45;
   white-space: pre-line;
 }
+
+.pause-xray-note {
+  max-width: calc(var(--user-scale) * 520px);
+  color: rgba(255, 255, 255, .78);
+  font-size: calc(var(--user-scale) * 15px);
+  line-height: 1.3;
+}
+.pause-xray-note[hidden] { display: none; }
+
+/* Online X-Ray's panel: a row of cards. An opened card has the face from the scene first, and larger cards beside it. */
+.track-panel.xray-panel {
+  width: fit-content;
+  min-width: min(92vw, 440px);
+  max-width: min(94vw, 1040px);
+  max-height: min(92vh, 760px);
+}
+.xray-view {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-height: 0;
+  padding: 18px 20px;
+  overflow: auto;
+  transition: opacity .16s ease;
+}
+.xray-panel.busy .xray-view { opacity: .6; }
+.xray-card {
+  position: relative;
+  flex: 0 0 auto;
+  display: block;
+  width: 156px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--glass-edge);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .06);
+  color: #fff;
+  font: inherit;
+  text-align: left;
+}
+button.xray-card { cursor: pointer; }
+button.xray-card:hover { border-color: var(--glass-edge-hover); }
+/* The keys are here. The lighter fill alone would only show under the name, below the picture. */
+.xray-card.kbd-nav-focus {
+  border-color: rgba(255, 255, 255, .9);
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .9);
+}
+.xray-view.opened .xray-card { width: 208px; }
+.xray-card-photo,
+.xray-scene-face {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  object-fit: cover;
+  object-position: center 20%;
+  background: linear-gradient(160deg, rgba(255, 255, 255, .12), rgba(255, 255, 255, .04));
+  color: rgba(255, 255, 255, .72);
+  font-size: 30px;
+  font-weight: 600;
+}
+.xray-scene-face {
+  flex: 0 0 auto;
+  width: 278px;
+  aspect-ratio: 1;
+  object-position: center;
+  border: 1px solid var(--glass-edge);
+  border-radius: 12px;
+}
+.xray-card-small {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 34%;
+  aspect-ratio: 3 / 4;
+  object-fit: cover;
+  object-position: center 20%;
+  border: 1px solid rgba(255, 255, 255, .55);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .45);
+}
+.xray-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px 12px;
+  line-height: 1.3;
+}
+.xray-card-name { font-size: 14px; font-weight: 600; }
+.xray-card-line { color: rgba(255, 255, 255, .68); font-size: 12px; }
+.xray-card-note { margin-top: 2px; color: rgba(255, 255, 255, .46); font-size: 10px; }
+.xray-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 20px 16px;
+}
+.xray-credit {
+  padding: 0 20px 16px;
+  color: rgba(255, 255, 255, .46);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.xray-actions[hidden],
+.xray-credit[hidden] { display: none; }
 
 .consent-body + .modal-actions {
   padding: 0 20px 20px;
@@ -7705,7 +7813,7 @@ svg {
 
 /* Panels */
 :is(#audioModal, #subtitleModal, #sourceModal, #episodesModal, #submitIntroModal, #subtitleHexModal,
-    #iptvChannelModal, #partyModal, #streamInfoModal, #p2pConsentModal) .track-panel {
+    #iptvChannelModal, #partyModal, #streamInfoModal, #p2pConsentModal, #xrayModal) .track-panel {
   border: 1px solid var(--glass-edge);
   border-radius: var(--glass-panel-radius);
   background: var(--glass-fill), var(--glass-night);
@@ -7717,7 +7825,7 @@ svg {
  * page (the picture is a separate surface), so the blur changed nothing on screen while still
  * costing a full-panel filter pass on every HUD repaint: the panels' lag in use. */
 :is(#audioModal, #subtitleModal, #sourceModal, #episodesModal, #submitIntroModal, #subtitleHexModal,
-    #iptvChannelModal, #partyModal, #streamInfoModal, #p2pConsentModal) :is(.track-panel, .track-panel.wide, .iptv-panel) {
+    #iptvChannelModal, #partyModal, #streamInfoModal, #p2pConsentModal, #xrayModal) :is(.track-panel, .track-panel.wide, .iptv-panel) {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -7767,7 +7875,7 @@ svg {
 /* Headers */
 :is(#audioModal, #subtitleModal) .track-header,
 :is(#sourceModal, #episodesModal, #submitIntroModal, #subtitleHexModal, #iptvChannelModal, #partyModal,
-    #streamInfoModal, #p2pConsentModal) .track-header-row {
+    #streamInfoModal, #p2pConsentModal, #xrayModal) .track-header-row {
   border-bottom: 1px solid var(--glass-edge);
 }
 /* Live TV's search field sits right under its header, so the field already separates it; with the

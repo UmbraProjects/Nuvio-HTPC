@@ -2136,7 +2136,7 @@
     <string name="settings_playback_pause_overlay_xray_mode_local">On-device</string>
     <string name="settings_playback_pause_overlay_xray_mode_local_desc">Recognise cast members locally on this PC when paused. Nothing leaves your device.</string>
     <string name="settings_playback_pause_overlay_xray_mode_online">Online (Slokker)</string>
-    <string name="settings_playback_pause_overlay_xray_mode_online_desc">Uses Slokker's X-Ray server (Cast: TMDB, TVmaze). Sends title IDs on start and a paused frame only when you click Identify Cast or press X; falls back to on-device if unreachable.</string>
+    <string name="settings_playback_pause_overlay_xray_mode_online_desc">Uses Slokker's X-Ray server (Cast: TMDB, TVmaze). Sends the title's IDs and where you pause. Video frames, from that moment and a few seconds around it, go out only when you click Identify Cast or press X; falls back to on-device if unreachable.</string>
     <string name="settings_playback_section_subtitle_audio">SUBTITLE AND AUDIO</string>
     <string name="settings_playback_section_subtitle_rendering">SUBTITLE RENDERING</string>
     <string name="settings_playback_selected_count">%1$d selected</string>
@@ -4957,6 +4957,7 @@
     <string name="player_hud_dv_mode_switch">Adjusting TV mode, please wait…</string>
     <string name="player_hud_xray_identify_cast">Identify Cast (X)</string>
     <string name="player_hud_xray_scanning">Scanning…</string>
+    <string name="player_hud_xray_whos_who">Who's who (X)</string>
     <string name="player_hud_xray_in_scene">In scene</string>
     <string name="player_hud_xray_cast">Cast</string>
     <string name="player_hud_xray_scene_cast">Scene cast (X-Ray)</string>

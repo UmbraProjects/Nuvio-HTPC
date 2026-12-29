@@ -300,6 +300,12 @@ internal class PlayerScreenRuntime(
     var xraySceneMatches by mutableStateOf<List<XRayCastMatch>>(emptyList())
     var xrayOnlineExtraCast by mutableStateOf<List<MetaPerson>>(emptyList())
     var xrayApiCast by mutableStateOf<XRayApiCast?>(null)
+    /** Online X-Ray's last answer about the paused moment. */
+    var xrayAnswer by mutableStateOf<XRayApiAnswer?>(null)
+    /** The frames already sent for that moment, so a card's button doesn't take them again. */
+    val xrayPictures = mutableListOf<XRayApiPicture>()
+    /** A card's button the viewer pressed, until the next scan tells the server. */
+    var xrayPressedButton: XRayApiButton? = null
     var xrayScanInProgress by mutableStateOf(false)
     var xrayLastScannedPositionBucket by mutableStateOf(-1L)
     var xrayManualScanRequestToken by mutableStateOf(0L)

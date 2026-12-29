@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="controls.css?v=20261228-hud-buttons-1">
+  <link rel="stylesheet" href="controls.css?v=20261229-xray-cards-1">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute">
@@ -329,6 +329,7 @@
             <button class="pause-xray-button" id="pauseXRayButton" type="button" hidden>
               <span class="pause-xray-label" id="pauseXRayButtonLabel" data-i18n="player_hud_xray_identify_cast">Identify Cast (X)</span>
             </button>
+            <span class="pause-xray-note" id="pauseXRayNote" hidden></span>
           </div>
           <div class="pause-source" id="pauseSource">
             <span class="pause-source-title" id="pauseSourceTitle"></span>
@@ -828,6 +829,20 @@
           </div>
         </div></div>
       </section>
+      <section class="modal-layer" id="xrayModal" aria-label="In scene" hidden data-i18n-aria-label="player_hud_xray_in_scene">
+        <div class="track-panel xray-panel" id="xrayPanel">
+          <div class="track-header-row">
+            <div class="track-title" id="xrayTitle"></div>
+            <div class="panel-actions">
+              <button class="panel-button" id="xrayBackButton" type="button" data-i18n="action_back" hidden>Back</button>
+              <button class="panel-button" id="xrayCloseButton" type="button" data-i18n="action_close">Close</button>
+            </div>
+          </div>
+          <div class="xray-view" id="xrayView"></div>
+          <div class="xray-actions" id="xrayActions"></div>
+          <div class="xray-credit" id="xrayCredit"></div>
+        </div>
+      </section>
       <section class="modal-layer" id="p2pConsentModal" aria-label="P2P streaming consent" hidden data-i18n-aria-label="player_hud_p2p_streaming_consent">
         <div class="track-panel submit">
           <div class="track-header-row">
@@ -898,6 +913,6 @@
       });
     })();
   </script>
-  <script src="controls.js?v=20261228-hud-buttons-1"></script>
+  <script src="controls.js?v=20261229-xray-cards-1"></script>
 </body>
 </html>
