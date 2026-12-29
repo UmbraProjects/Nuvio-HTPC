@@ -592,27 +592,55 @@ internal fun PlayerScreenRuntime.BindPlayerRuntimeEffects() {
 
 private const val XRAY_PAUSE_SETTLE_MS = 180L
 private const val XRAY_POSITION_BUCKET_MS = 500L
+private const val XRAY_ONLINE_CAPTURE_MAX_SIDE = 1600
+private const val XRAY_ONLINE_MAX_POLL_RETRIES = 4
+private const val XRAY_ONLINE_POLL_DELAY_MS = 2_000L
+
+internal fun resolveEffectiveXRayMode(
+    configured: DesktopPauseOverlayXRayMode,
+    onlineConfigured: Boolean = OnlineXRayService.isConfigured,
+): DesktopPauseOverlayXRayMode =
+    if (configured == DesktopPauseOverlayXRayMode.Online && !onlineConfigured) {
+        DesktopPauseOverlayXRayMode.Local
+    } else {
+        configured
+    }
 
 @Composable
 private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
+    val effectiveXRayMode = resolveEffectiveXRayMode(playerSettingsUiState.desktopPauseOverlayXRayMode)
+
     LaunchedEffect(parentMetaType, parentMetaId, activeSeasonNumber, activeEpisodeNumber) {
         playerEpisodeCast = emptyList()
         playerEpisodeGuestStars = emptyList()
         xraySceneMatches = emptyList()
+        xrayOnlineExtraCast = emptyList()
+        xrayApiCast = null
         xrayScanInProgress = false
         xrayLastScannedPositionBucket = -1L
+        xrayManualScanRequestToken = 0L
         val sessionKey = "$parentMetaType:$parentMetaId:${activeSeasonNumber ?: -1}:${activeEpisodeNumber ?: -1}"
         PlayerXRayRecognizer.resetSession(sessionKey)
     }
 
-    val xrayEligible = PlayerXRayRecognizer.isSupported &&
+    LaunchedEffect(effectiveXRayMode) {
+        xraySceneMatches = emptyList()
+        xrayOnlineExtraCast = emptyList()
+        xrayScanInProgress = false
+        xrayLastScannedPositionBucket = -1L
+        if (effectiveXRayMode != DesktopPauseOverlayXRayMode.Online) {
+            xrayApiCast = null
+        }
+    }
+
+    val xrayBaseEligible = PlayerXRayRecognizer.isSupported &&
         playerSettingsUiState.desktopPauseOverlayEnabled &&
-        playerSettingsUiState.desktopPauseOverlayXRayEnabled &&
+        effectiveXRayMode != DesktopPauseOverlayXRayMode.Off &&
         !isIptvPlayback &&
         !isYouTubeVideoPlayback &&
         !isProviderDiagnosticVideoPlayback &&
         errorMessage == null
-    val isPausedForXRay = xrayEligible &&
+    val isPausedForXRay = xrayBaseEligible &&
         !playbackSnapshot.isPlaying &&
         !playbackSnapshot.isLoading &&
         !playbackSnapshot.isEnded &&
@@ -623,7 +651,39 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         -1L
     }
 
+    // Online mode: warm up the server's cast index once playback starts so cached `spots` are ready
+    // on pause and explicit `/look` scans return quickly. Never runs in Off or Local modes.
+    val onlineWarmupReady = xrayBaseEligible &&
+        effectiveXRayMode == DesktopPauseOverlayXRayMode.Online &&
+        playbackSnapshot.durationMs > 0L
     LaunchedEffect(
+        onlineWarmupReady,
+        parentMetaType,
+        parentMetaId,
+        activeSeasonNumber,
+        activeEpisodeNumber,
+    ) {
+        if (!onlineWarmupReady) return@LaunchedEffect
+        val title = XRayApiTitle(
+            imdb = extractParentalGuideImdbId(parentMetaId),
+            tmdb = extractParentalGuideTmdbId(parentMetaId),
+            season = activeSeasonNumber,
+            episode = activeEpisodeNumber,
+            lengthSeconds = playbackSnapshot.durationMs / 1000.0,
+        )
+        if (!title.hasExternalId) return@LaunchedEffect
+        val cast = withContext(Dispatchers.IO) {
+            OnlineXRayService.client.cast(title)
+        }
+        if (cast != null) {
+            xrayApiCast = cast
+        }
+    }
+
+    // Local mode: automatic on-pause scan. Online mode: passive cached-spot lookup only (never
+    // sends a frame to the server automatically on pause).
+    LaunchedEffect(
+        effectiveXRayMode,
         isPausedForXRay,
         positionBucket,
         parentMetaType,
@@ -631,14 +691,42 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         activeSeasonNumber,
         activeEpisodeNumber,
         playerMetaCast,
+        xrayApiCast,
         playerController,
     ) {
         if (!isPausedForXRay) {
             xrayScanInProgress = false
             if (xraySceneMatches.isNotEmpty()) xraySceneMatches = emptyList()
+            if (xrayOnlineExtraCast.isNotEmpty()) xrayOnlineExtraCast = emptyList()
             xrayLastScannedPositionBucket = -1L
             return@LaunchedEffect
         }
+
+        if (effectiveXRayMode == DesktopPauseOverlayXRayMode.Online) {
+            // Keep explicit `/look` results intact while staying at the same paused position.
+            if (positionBucket == xrayLastScannedPositionBucket) return@LaunchedEffect
+            val apiCast = xrayApiCast
+            val nearPeople = apiCast?.near(playbackSnapshot.positionMs / 1000.0).orEmpty()
+            if (nearPeople.isNotEmpty()) {
+                val localCandidates = mergeXRayCastCandidates(
+                    titleCast = playerMetaCast,
+                    episodeCast = playerEpisodeCast,
+                    episodeGuestStars = playerEpisodeGuestStars,
+                )
+                val (matches, extra) = mapOnlineXRayPeopleToSceneMatches(
+                    apiPeople = nearPeople,
+                    localCandidates = localCandidates,
+                    apiCastPeople = apiCast?.people.orEmpty(),
+                )
+                xraySceneMatches = matches
+                xrayOnlineExtraCast = extra
+            } else {
+                if (xraySceneMatches.isNotEmpty()) xraySceneMatches = emptyList()
+                if (xrayOnlineExtraCast.isNotEmpty()) xrayOnlineExtraCast = emptyList()
+            }
+            return@LaunchedEffect
+        }
+
         if (positionBucket == xrayLastScannedPositionBucket && xraySceneMatches.isNotEmpty()) {
             return@LaunchedEffect
         }
@@ -647,7 +735,7 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         delay(XRAY_PAUSE_SETTLE_MS)
         xrayScanInProgress = true
         try {
-            val frame = withContext(Dispatchers.Default) { controller.captureVideoFrame(maxSide = 1280) }
+            val frame = withContext(Dispatchers.Default) { controller.captureVideoFrame(maxSide = 1920) }
                 ?: return@LaunchedEffect
 
             val season = activeSeasonNumber
@@ -679,11 +767,143 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
                 cast = candidates,
             )
             xraySceneMatches = matches
+            xrayOnlineExtraCast = emptyList()
             xrayLastScannedPositionBucket = positionBucket
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
             // Keep static cast order if frame capture or inference fails.
+        } finally {
+            xrayScanInProgress = false
+        }
+    }
+
+    // Online mode explicit scan: runs only when the viewer clicks "Identify Cast" or presses X
+    // while paused, cancelling automatically on resume or seek, with graceful local fallback.
+    var handledManualScanToken by remember { mutableStateOf(0L) }
+    LaunchedEffect(
+        xrayManualScanRequestToken,
+        effectiveXRayMode,
+        isPausedForXRay,
+        positionBucket,
+        playerController,
+    ) {
+        val requestToken = xrayManualScanRequestToken
+        if (requestToken <= 0L || requestToken == handledManualScanToken) return@LaunchedEffect
+        if (!isPausedForXRay || effectiveXRayMode != DesktopPauseOverlayXRayMode.Online) return@LaunchedEffect
+        val controller = playerController ?: return@LaunchedEffect
+        handledManualScanToken = requestToken
+        xrayScanInProgress = true
+        try {
+            val season = activeSeasonNumber
+            val episode = activeEpisodeNumber
+            if (isSeries && season != null && episode != null &&
+                playerEpisodeCast.isEmpty() && playerEpisodeGuestStars.isEmpty()
+            ) {
+                val (epCast, epGuests) = TmdbMetadataService.fetchEpisodeCredits(
+                    metaType = parentMetaType,
+                    metaId = parentMetaId,
+                    season = season,
+                    episode = episode,
+                )
+                playerEpisodeCast = epCast
+                playerEpisodeGuestStars = epGuests
+            }
+
+            val localCandidates = mergeXRayCastCandidates(
+                titleCast = playerMetaCast,
+                episodeCast = playerEpisodeCast,
+                episodeGuestStars = playerEpisodeGuestStars,
+            )
+            val second = playbackSnapshot.positionMs / 1000.0
+            val title = XRayApiTitle(
+                imdb = extractParentalGuideImdbId(parentMetaId),
+                tmdb = extractParentalGuideTmdbId(parentMetaId),
+                season = season,
+                episode = episode,
+                lengthSeconds = playbackSnapshot.durationMs / 1000.0,
+            )
+
+            var onlineHandled = false
+            var capturedFrame: CapturedVideoFrame? = null
+            if (title.hasExternalId) {
+                val cast = xrayApiCast ?: withContext(Dispatchers.IO) {
+                    OnlineXRayService.client.cast(title)
+                }?.also { xrayApiCast = it }
+
+                if (cast != null) {
+                    if (cast.voices) {
+                        xraySceneMatches = emptyList()
+                        xrayOnlineExtraCast = emptyList()
+                        xrayLastScannedPositionBucket = positionBucket
+                        onlineHandled = true
+                    } else {
+                        capturedFrame = withContext(Dispatchers.Default) {
+                            controller.captureVideoFrame(maxSide = XRAY_ONLINE_CAPTURE_MAX_SIDE)
+                        }
+                        val jpeg = capturedFrame?.let { frame ->
+                            withContext(Dispatchers.Default) { PlayerXRayRecognizer.encodeFrameToJpeg(frame) }
+                        }
+                        if (jpeg != null) {
+                            var look = withContext(Dispatchers.IO) {
+                                OnlineXRayService.client.look(title, cast, jpeg, second)
+                            }
+                            var pollAttempt = 0
+                            while (look != null && look.more && pollAttempt < XRAY_ONLINE_MAX_POLL_RETRIES) {
+                                xrayApiCast = look.cast
+                                if (look.people.isNotEmpty()) {
+                                    val (interimMatches, interimExtra) = mapOnlineXRayPeopleToSceneMatches(
+                                        apiPeople = look.people,
+                                        localCandidates = localCandidates,
+                                        apiCastPeople = look.cast.people,
+                                    )
+                                    xraySceneMatches = interimMatches
+                                    xrayOnlineExtraCast = interimExtra
+                                }
+                                delay(XRAY_ONLINE_POLL_DELAY_MS)
+                                look = withContext(Dispatchers.IO) {
+                                    OnlineXRayService.client.look(title, look.cast, jpeg, second)
+                                }
+                                pollAttempt++
+                            }
+                            if (look != null) {
+                                xrayApiCast = look.cast
+                                val (matches, extra) = mapOnlineXRayPeopleToSceneMatches(
+                                    apiPeople = look.people,
+                                    localCandidates = localCandidates,
+                                    apiCastPeople = look.cast.people,
+                                )
+                                xraySceneMatches = matches
+                                xrayOnlineExtraCast = extra
+                                xrayLastScannedPositionBucket = positionBucket
+                                onlineHandled = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Graceful fallback to on-device X-Ray if both servers are unreachable, busy, or lack IDs.
+            if (!onlineHandled && localCandidates.isNotEmpty()) {
+                val fullFrame = capturedFrame ?: withContext(Dispatchers.Default) {
+                    controller.captureVideoFrame(maxSide = 1920)
+                }
+                if (fullFrame != null) {
+                    val sessionKey = "$parentMetaType:$parentMetaId:${season ?: -1}:${episode ?: -1}"
+                    val matches = PlayerXRayRecognizer.identifyCastInFrame(
+                        sessionKey = sessionKey,
+                        frame = fullFrame,
+                        cast = localCandidates,
+                    )
+                    xraySceneMatches = matches
+                    xrayOnlineExtraCast = emptyList()
+                    xrayLastScannedPositionBucket = positionBucket
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Keep existing cast order if recognition fails.
         } finally {
             xrayScanInProgress = false
         }

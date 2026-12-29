@@ -636,6 +636,14 @@ private fun NativePlayerSurface(
             }
             // Enter no longer starts walking the on-screen controls (2026-11-15): the player menu (P, a pad's View)
             // reaches everything they did.
+            // Online X-Ray: X while paused triggers an explicit scene scan without colliding with custom bindings.
+            if (event.keyCode == KeyEvent.VK_X &&
+                PlayerShortcutsRepository.actionForKeyCode(event.keyCode) == null &&
+                controller.triggerPauseOverlayXRayScanIfAvailable()
+            ) {
+                event.consume()
+                return@KeyEventDispatcher true
+            }
             // Rebindable actions, resolved against the user's current bindings.
             val action = PlayerShortcutsRepository.actionForKeyCode(event.keyCode)
                 ?: return@KeyEventDispatcher false
@@ -841,6 +849,17 @@ private fun NativePlayerSurface(
             PlaybackRedirectResolver.noteOpened(sourceUrl, playbackUrl)
             val sentHeaders = headers ?: PlaybackUserAgentFallback.headersFor(playbackUrl, playbackHeaders)
             lastOpened = playbackUrl to sentHeaders
+            val dolbyVisionHint = streamMetadataSuggestsDolbyVision(
+                streamTitle = playerControlsState.streamTitle,
+                streamFilename = playerControlsState.streamFilename,
+                streamSubtitle = playerControlsState.video.streamSubtitle,
+            )
+            // TV-led DV bypasses d3d11vpp (RTX VSR / True HDR). Suppressing the init-time RTX
+            // flags on DV-hinted streams also prevents a first-launch race before
+            // NvidiaRtxDriverState finishes probing from blocking live-player reuse on failover.
+            val suppressRtxForDvTunnel = dolbyVisionHint &&
+                playerSettings.desktopDolbyVisionOutputEnabled &&
+                playerSettings.desktopHdrMode != DesktopHdrMode.AlwaysTonemap
             controller.attach(
                 tracePlaybackStart = tracePlaybackStart,
                 sourceUrl = playbackUrl,
@@ -852,6 +871,7 @@ private fun NativePlayerSurface(
                     title = playerControlsState.title,
                     episodeText = playerControlsState.episodeText,
                 ),
+                dolbyVisionHint = dolbyVisionHint,
                 playWhenReady = playWhenReady,
                 initialPositionMs = positionMs,
                 initialProgressFraction = progressFraction,
@@ -868,12 +888,12 @@ private fun NativePlayerSurface(
                 // The menu's session toggles carry into the next episode's attach. They are not
                 // keys of this effect, so flipping one mid-file never re-attaches; the profile
                 // pass applies it live instead.
-                nvidiaRtxSuperResolutionEnabled = (
+                nvidiaRtxSuperResolutionEnabled = !suppressRtxForDvTunnel && (
                     PlayerSettingsRepository.uiState.value.desktopRtxVsrSessionOverride
                         ?: nvidiaRtxSuperResolutionEnabled
                     ) && playerSettings.desktopMpvConfigMode != DesktopMpvConfigMode.Full &&
                     NvidiaRtxDriverState.settings.value.superResolutionEnabled != false,
-                nvidiaRtxHdrEnabled = (
+                nvidiaRtxHdrEnabled = !suppressRtxForDvTunnel && (
                     PlayerSettingsRepository.uiState.value.desktopRtxTrueHdrSessionOverride
                         ?: nvidiaRtxHdrEnabled
                     ) && playerSettings.desktopMpvConfigMode != DesktopMpvConfigMode.Full &&
@@ -1863,6 +1883,21 @@ internal fun parseDvTunnelPlaybackInfoLabel(statusJson: String): String? {
     } else {
         "TV-led Dolby Vision"
     }
+}
+
+private val dvStreamHintTokenRegex =
+    Regex("(^|[^a-z0-9])(dv|dovi|dolby[ ._-]?vision)([^a-z0-9]|$)")
+
+internal fun streamMetadataSuggestsDolbyVision(
+    streamTitle: String?,
+    streamFilename: String?,
+    streamSubtitle: String? = null,
+): Boolean {
+    val combined = listOfNotNull(streamFilename, streamTitle, streamSubtitle)
+        .filter { it.isNotBlank() }
+        .joinToString(" ")
+        .lowercase()
+    return combined.isNotEmpty() && dvStreamHintTokenRegex.containsMatchIn(combined)
 }
 
 internal fun desktopHdrInfoLabel(

@@ -213,7 +213,6 @@
         </section>
         <nav class="header-actions" aria-label="Player actions" data-i18n-aria-label="player_hud_player_actions">
           <button class="header-button" id="lockButton" data-command="lock" aria-label="Lock controls" title="Lock controls" data-i18n-aria-label="player_hud_lock_controls" data-i18n-title="player_hud_lock_controls"><svg><use id="lockIcon" href="#icon-lock"></use></svg></button>
-          <button class="header-button" id="videoSettingsButton" data-command="videoSettings" aria-label="Video settings" title="Video settings" data-i18n-aria-label="player_hud_video_settings" data-i18n-title="player_hud_video_settings"><svg><use href="#icon-build"></use></svg></button>
           <button class="header-button" id="backButton" data-command="back" aria-label="Close player" data-i18n-aria-label="player_hud_close_player"><svg><use href="#icon-close"></use></svg></button>
         </nav>
         <div class="player-clock" id="playerClock">
@@ -294,6 +293,11 @@
         <span class="center-spinner" aria-hidden="true"></span>
       </section>
 
+      <section class="dv-mode-switch-banner" id="dvModeSwitchBanner" role="status" aria-live="polite" aria-hidden="true">
+        <span class="dv-mode-switch-spinner" aria-hidden="true"></span>
+        <span class="dv-mode-switch-text" id="dvModeSwitchText">Adjusting TV mode, please wait…</span>
+      </section>
+
       <section class="playback-error" id="playbackError" aria-label="Playback error" aria-hidden="true" data-i18n-aria-label="player_hud_playback_error">
         <div class="playback-error-content">
           <h1 class="playback-error-title" id="playbackErrorTitle" data-i18n="player_hud_playback_error">Playback error</h1>
@@ -314,12 +318,17 @@
             <span class="pause-episode-info" id="pauseEpisodeInfo"></span>
           </div>
           <div class="pause-description" id="pauseDescription"></div>
-          <div class="pause-status-pill" id="pauseStatusPill" hidden>
-            <span class="pause-status-icon" aria-hidden="true"><span></span><span></span></span>
-            <span class="pause-status-label">Paused</span>
-            <span class="pause-status-divider" aria-hidden="true"></span>
-            <span class="pause-status-time" id="pauseStatusTime"></span>
-            <span class="pause-status-duration" id="pauseStatusDuration"></span>
+          <div class="pause-status-row" id="pauseStatusRow">
+            <div class="pause-status-pill" id="pauseStatusPill" hidden>
+              <span class="pause-status-icon" aria-hidden="true"><span></span><span></span></span>
+              <span class="pause-status-label">Paused</span>
+              <span class="pause-status-divider" aria-hidden="true"></span>
+              <span class="pause-status-time" id="pauseStatusTime"></span>
+              <span class="pause-status-duration" id="pauseStatusDuration"></span>
+            </div>
+            <button class="pause-xray-button" id="pauseXRayButton" type="button" hidden>
+              <span class="pause-xray-label" id="pauseXRayButtonLabel">Identify Cast (X)</span>
+            </button>
           </div>
           <div class="pause-source" id="pauseSource">
             <span class="pause-source-title" id="pauseSourceTitle"></span>
@@ -447,6 +456,7 @@
             <button class="action" data-action-priority="65" id="submitIntroButton" data-command="submitIntro" aria-label="Submit intro" title="Submit intro" data-i18n-aria-label="player_hud_submit_intro" data-i18n-title="player_hud_submit_intro"><svg><use href="#icon-flag"></use></svg><span data-i18n="player_hud_submit">Submit</span></button>
             <button class="action" data-action-priority="35" id="partyButton" data-command="party" aria-label="Watch party" title="Watch party" hidden data-i18n-aria-label="player_hud_watch_party" data-i18n-title="player_hud_watch_party"><svg><use href="#icon-party"></use></svg><span id="partyButtonLabel" data-i18n="player_hud_party">Party</span></button>
             <button class="action pip-action" data-action-priority="30" id="pictureInPictureButton" data-command="pictureInPicture" aria-label="Picture in picture" title="Picture in picture" data-i18n-aria-label="player_hud_picture_in_picture" data-i18n-title="player_hud_picture_in_picture"><svg><use href="#icon-pip"></use></svg><span data-i18n="player_hud_pip">PiP</span></button>
+            <button class="action" data-action-priority="28" id="videoSettingsButton" data-command="videoSettings" aria-label="Video settings" title="Video settings" data-i18n-aria-label="player_hud_video_settings" data-i18n-title="player_hud_video_settings"><svg><use href="#icon-build"></use></svg><span data-i18n="player_hud_video">Video</span></button>
             <button class="action action-overflow-toggle" id="actionOverflowButton" type="button" aria-label="More controls" title="More controls" aria-haspopup="true" aria-expanded="false" hidden data-i18n-aria-label="player_hud_more_controls" data-i18n-title="player_hud_more_controls"><svg><use href="#icon-action-overflow"></use></svg><svg class="ultra-gear-glyph" aria-hidden="true"><use href="#icon-settings"></use></svg><span data-i18n="player_hud_more">More</span></button>
             <!-- Pinned at the right end of the action row (not overflow-capable on purpose, so it
                  stays directly reachable in every layout rather than folding into the popover). -->

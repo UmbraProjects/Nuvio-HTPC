@@ -14,6 +14,7 @@
 #include <cstring>
 
 // Bytecode compiled from system/shaders at build time.
+#include "dovi_capture_ps.h"
 #include "dovi_compose_chroma.h"
 #include "dovi_compose_luma.h"
 #include "dovi_copy_ps.h"
@@ -167,6 +168,15 @@ struct GuiParams
   std::uint32_t cursorSize;
 };
 
+struct CaptureParams
+{
+  float fromCodes[3][4];
+  float fromSource[3][4];
+  float offset[4];
+  std::uint32_t picLeft, picTop, picWidth, picHeight;
+  std::uint32_t dstWidth, dstHeight, frameWidth, frameHeight;
+};
+
 } // namespace
 
 std::optional<DvGuiTransform> BuildGuiTransform(const DvColourParams& colour,
@@ -209,6 +219,61 @@ std::optional<DvGuiTransform> BuildGuiTransform(const DvColourParams& colour,
         return {};
       out.toSource[r][c] = static_cast<float>(toSource[r][c]);
       out.toCodes[r][c] = static_cast<float>((*codes)[r][c]);
+    }
+    out.offset[r] = static_cast<float>(colour.offset[r] / 268435456.0);
+  }
+  return out;
+}
+
+std::optional<DvCaptureTransform> BuildCaptureTransform(const DvColourParams& colour,
+                                                        bool primariesBt2020,
+                                                        const double (&m709)[3][3])
+{
+  Mat3 ycc;
+  for (int i = 0; i < 9; ++i)
+    ycc[i / 3][i % 3] = colour.ycc[i] / 8192.0;
+
+  Mat3 toSource{};
+  if (colour.colorSpace == 2 || primariesBt2020)
+  {
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c)
+        toSource[r][c] = m709[r][c];
+  }
+  else
+  {
+    toSource[0][0] = toSource[1][1] = toSource[2][2] = 1.0;
+  }
+
+  if (colour.colorSpace == 2)
+  {
+    Mat3 lms;
+    for (int i = 0; i < 9; ++i)
+      lms[i / 3][i % 3] = colour.lms[i] / 16384.0;
+    const std::optional<Mat3> lmsInverse = Invert(lms);
+    if (!lmsInverse)
+      return {};
+    const Mat3 rgbToLms = {{{7222 / 16384.0, 8771 / 16384.0, 390 / 16384.0},
+                            {2654 / 16384.0, 12430 / 16384.0, 1300 / 16384.0},
+                            {0.0, 422 / 16384.0, 15962 / 16384.0}}};
+    toSource = Multiply(Multiply(*lmsInverse, rgbToLms), toSource);
+  }
+  else if (colour.colorSpace != 0)
+    return {};
+
+  const std::optional<Mat3> fromSource = Invert(toSource);
+  if (!fromSource)
+    return {};
+
+  DvCaptureTransform out;
+  for (int r = 0; r < 3; ++r)
+  {
+    for (int c = 0; c < 3; ++c)
+    {
+      if (!std::isfinite(ycc[r][c]) || !std::isfinite((*fromSource)[r][c]))
+        return {};
+      out.fromCodes[r][c] = static_cast<float>(ycc[r][c]);
+      out.fromSource[r][c] = static_cast<float>((*fromSource)[r][c]);
     }
     out.offset[r] = static_cast<float>(colour.offset[r] / 268435456.0);
   }
@@ -343,7 +408,8 @@ bool CDvGpuCarrier::CreatePackingShaders(HRESULT& hr, std::string& message)
       FAILED(hr =
                  CreateShader(d, dovi_fullscreen_vs, sizeof(dovi_fullscreen_vs), m_fullscreenVs)) ||
       FAILED(hr = CreateShader(d, dovi_copy_ps, sizeof(dovi_copy_ps), m_copyPs)) ||
-      FAILED(hr = CreateShader(d, dovi_gui_ps, sizeof(dovi_gui_ps), m_guiPs)))
+      FAILED(hr = CreateShader(d, dovi_gui_ps, sizeof(dovi_gui_ps), m_guiPs)) ||
+      FAILED(hr = CreateShader(d, dovi_capture_ps, sizeof(dovi_capture_ps), m_capturePs)))
   {
     message = "cannot create the packing shaders";
     return false;
@@ -384,6 +450,8 @@ bool CDvGpuCarrier::CreatePackingShaders(HRESULT& hr, std::string& message)
     hr = CreateConstantBuffer(d, sizeof(PackParams), m_packParams);
   if (SUCCEEDED(hr))
     hr = CreateConstantBuffer(d, sizeof(GuiParams), m_guiParams);
+  if (SUCCEEDED(hr))
+    hr = CreateConstantBuffer(d, sizeof(CaptureParams), m_captureParams);
   if (FAILED(hr))
   {
     message = "cannot create buffers";
@@ -433,6 +501,7 @@ void CDvGpuCarrier::Release()
   m_reshapeParams.Reset();
   m_packParams.Reset();
   m_guiParams.Reset();
+  m_captureParams.Reset();
   m_rasterizer.Reset();
   m_unpackCs.Reset();
   m_scaleCs.Reset();
@@ -442,6 +511,7 @@ void CDvGpuCarrier::Release()
   m_fullscreenVs.Reset();
   m_copyPs.Reset();
   m_guiPs.Reset();
+  m_capturePs.Reset();
   m_elVerticalCs.Reset();
   m_composeLumaCs.Reset();
   m_composeChromaCs.Reset();
@@ -917,6 +987,114 @@ bool CDvGpuCarrier::CompositeGui(ID3D11Texture2D* frame,
   m_deferred->PSSetShaderResources(0, 2, srvs);
   DrawFullscreen(m_guiPs.Get(), rtv.Get(), width, height);
   return Submit();
+}
+
+bool CDvGpuCarrier::CaptureSdrRgba(ID3D11Texture2D* frame,
+                                   const DvRect& picture,
+                                   const DvCaptureTransform& transform,
+                                   unsigned maxSide,
+                                   std::vector<std::uint8_t>& outRgba,
+                                   unsigned& outWidth,
+                                   unsigned& outHeight)
+{
+  const std::optional<TextureSize> frameSize = TargetSize(frame);
+  if (!m_device || !m_immediate || !m_capturePs || !m_captureParams || !frameSize)
+    return false;
+
+  const unsigned picLeft = std::min(picture.left, frameSize->width);
+  const unsigned picTop = std::min(picture.top, frameSize->height);
+  const unsigned picRight =
+      (picture.right > picLeft && picture.right <= frameSize->width) ? picture.right : frameSize->width;
+  const unsigned picBottom =
+      (picture.bottom > picTop && picture.bottom <= frameSize->height) ? picture.bottom : frameSize->height;
+  const unsigned picW = picRight - picLeft;
+  const unsigned picH = picBottom - picTop;
+  if (picW == 0 || picH == 0)
+    return false;
+
+  const unsigned clampedMax = std::clamp(maxSide, 32u, 1920u);
+  unsigned dstW = picW;
+  unsigned dstH = picH;
+  if (dstW > clampedMax || dstH > clampedMax)
+  {
+    const double scale = static_cast<double>(clampedMax) / static_cast<double>(std::max(dstW, dstH));
+    dstW = std::max(1u, static_cast<unsigned>(std::lround(dstW * scale)));
+    dstH = std::max(1u, static_cast<unsigned>(std::lround(dstH * scale)));
+  }
+
+  D3D11_TEXTURE2D_DESC rtDesc{};
+  rtDesc.Width = dstW;
+  rtDesc.Height = dstH;
+  rtDesc.MipLevels = 1;
+  rtDesc.ArraySize = 1;
+  rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  rtDesc.SampleDesc.Count = 1;
+  rtDesc.Usage = D3D11_USAGE_DEFAULT;
+  rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+  D3D11_TEXTURE2D_DESC stgDesc = rtDesc;
+  stgDesc.Usage = D3D11_USAGE_STAGING;
+  stgDesc.BindFlags = 0;
+  stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+  ComPtr<ID3D11Texture2D> rtTex, stagingTex;
+  ComPtr<ID3D11ShaderResourceView> frameView;
+  ComPtr<ID3D11RenderTargetView> rtv;
+  if (FAILED(m_device->CreateTexture2D(&rtDesc, nullptr, &rtTex)) ||
+      FAILED(m_device->CreateTexture2D(&stgDesc, nullptr, &stagingTex)) ||
+      FAILED(m_device->CreateShaderResourceView(frame, nullptr, &frameView)) ||
+      FAILED(m_device->CreateRenderTargetView(rtTex.Get(), nullptr, &rtv)))
+    return false;
+
+  CaptureParams params{};
+  for (int r = 0; r < 3; ++r)
+  {
+    for (int c = 0; c < 3; ++c)
+    {
+      params.fromCodes[r][c] = transform.fromCodes[r][c];
+      params.fromSource[r][c] = transform.fromSource[r][c];
+    }
+    params.offset[r] = transform.offset[r];
+  }
+  params.picLeft = picLeft;
+  params.picTop = picTop;
+  params.picWidth = picW;
+  params.picHeight = picH;
+  params.dstWidth = dstW;
+  params.dstHeight = dstH;
+  params.frameWidth = frameSize->width;
+  params.frameHeight = frameSize->height;
+
+  if (!UpdateConstants(m_captureParams.Get(), params))
+  {
+    Abandon();
+    return false;
+  }
+
+  ID3D11ShaderResourceView* srvs[] = {frameView.Get()};
+  m_deferred->PSSetConstantBuffers(0, 1, m_captureParams.GetAddressOf());
+  m_deferred->PSSetShaderResources(0, 1, srvs);
+  DrawFullscreen(m_capturePs.Get(), rtv.Get(), dstW, dstH);
+  if (!Submit())
+    return false;
+
+  m_immediate->CopyResource(stagingTex.Get(), rtTex.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(m_immediate->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData)
+    return false;
+
+  const std::size_t rowBytes = static_cast<std::size_t>(dstW) * 4u;
+  outRgba.resize(rowBytes * static_cast<std::size_t>(dstH));
+  const auto* src = static_cast<const std::uint8_t*>(mapped.pData);
+  for (unsigned y = 0; y < dstH; ++y)
+  {
+    std::memcpy(outRgba.data() + static_cast<std::size_t>(y) * rowBytes,
+                src + static_cast<std::size_t>(y) * mapped.RowPitch, rowBytes);
+  }
+  m_immediate->Unmap(stagingTex.Get(), 0);
+  outWidth = dstW;
+  outHeight = dstH;
+  return true;
 }
 
 } // namespace DVTUNNEL

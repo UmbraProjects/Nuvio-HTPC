@@ -99,6 +99,19 @@ abstract class GenerateRuntimeConfigsTask : DefaultTask() {
             )
         }
 
+        outDir.resolve("com/nuvio/app/features/player").apply {
+            mkdirs()
+            resolve("XRayConfig.kt").writeText(
+                """
+                |package com.nuvio.app.features.player
+                |
+                |object XRayConfig {
+                |    const val SERVERS = "${props.getProperty("XRAY_SERVERS", "")}"
+                |}
+                """.trimMargin()
+            )
+        }
+
         outDir.resolve("com/nuvio/app/features/player/skip").apply {
             mkdirs()
             resolve("IntroDbConfig.kt").writeText(
@@ -312,7 +325,7 @@ val isAndroidAppBundleBuild = requestedGradleTasks.any { taskName ->
 
 val generateRuntimeConfigs = tasks.register<GenerateRuntimeConfigsTask>("generateRuntimeConfigs") {
     outputDir.set(generatedRuntimeConfigDir)
-    defaultsRevision.set("official-backend-fallback-1")
+    defaultsRevision.set("official-backend-fallback-2")
     val localProps = rootProject.layout.projectDirectory.file("local.properties")
     // @Optional only tolerates null, not a missing file (local.properties is gitignored, absent in CI).
     localPropertiesFile.set(providers.provider { localProps.takeIf { it.asFile.exists() } })

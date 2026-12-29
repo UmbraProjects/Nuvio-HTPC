@@ -397,6 +397,15 @@ internal object NativePlayerBridge {
     /** Live toggle for Prefer 60 Hz Dolby Vision output. */
     external fun setDolbyVisionPrefer60Hz(prefer60Hz: Boolean)
 
+    /**
+     * Marks an imminent player teardown -> create replacement for another DV stream so teardown
+     * hands Windows HDR / Fixed Refresh / 8 bpc state to the next session instead of blinking HDR on.
+     */
+    external fun setDolbyVisionHandoffPending(pending: Boolean)
+
+    /** Restores any pre-enter / handed-off DV display state if the replacement player never starts. */
+    external fun restorePendingDolbyVisionDisplayState()
+
     val controlsPageUrl: String
         get() = currentControlsPageAssets().url
 

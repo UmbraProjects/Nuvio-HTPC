@@ -295,6 +295,9 @@ data class PlayerPauseOverlayState(
     // Opt-in on-pause face recognition that surfaces actors currently on screen first.
     val pauseOverlayXRayEnabled: Boolean = true,
     val pauseOverlayXRayScanning: Boolean = false,
+    // True in Online (Slokker) mode: show cached spots passively and send a frame only on demand.
+    val pauseOverlayXRayManualOnly: Boolean = false,
+    val pauseOverlayXRayScanned: Boolean = false,
     // Top-billed cast for the pause overlay's bottom cast dock; empty hides it.
     val pauseOverlayCast: List<PlayerControlCastItem> = emptyList(),
 )
@@ -352,6 +355,9 @@ data class PlayerControlVideoState(
     val rtxTrueHdrEnabled: Boolean = false,
     // The player menu's Loop (PlayerSettingsUiState.playerLoopSessionEnabled).
     val loopEnabled: Boolean = false,
+    // Raw stream description/release lines (not shown on the pause overlay), used by desktop
+    // pre-VO Dolby Vision detection when the resolved filename is obfuscated.
+    val streamSubtitle: String = "",
 )
 
 /** The subtitles panel's live state (its captions are [PlayerControlsState.subtitleLabels]). */

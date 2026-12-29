@@ -46,6 +46,10 @@ public:
   static void Log(int level, const std::string& message);
 
   static void SetFixedRefreshProfile(bool enable);
+  static bool PrepareBeforeVo(HWND hwnd);
+  static void SetHandoffPending(bool pending);
+  static bool IsHandoffPending();
+  static bool HasPendingPreEnterState();
   static void RestorePendingPreEnterHdr();
   static void RemoveLeftoverOutput(HWND hwnd);
   static bool IsSupportedDisplay(HWND hwnd);

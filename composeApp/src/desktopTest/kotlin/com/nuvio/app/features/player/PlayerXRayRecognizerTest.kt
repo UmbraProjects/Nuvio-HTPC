@@ -205,4 +205,42 @@ class PlayerXRayRecognizerTest {
         )
         assertEquals(listOf("lars", "lennart"), matches.map { it.key })
     }
+
+    @Test
+    fun multiViewMatcherUsesStrongestExposureAndAcceptsBorderlineMargin() {
+        val connie = l2Normalize(floatArrayOf(1f, 0f, 0f, 0f))!!
+        val other = l2Normalize(floatArrayOf(0f, 1f, 0f, 0f))!!
+        val gallery = mapOf(
+            "connie" to listOf(connie),
+            "other" to listOf(other),
+        )
+        // Raw shaded exposure scores below threshold (0.31), while gamma-lifted exposure scores 0.39 vs 0.32 (margin 0.07).
+        val shadedRaw = l2Normalize(floatArrayOf(0.31f, 0.25f, 0.917f, 0f))!!
+        val shadedLifted = l2Normalize(floatArrayOf(0.39f, 0.32f, 0.863f, 0f))!!
+
+        val matches = matchFaceViewsToCast(
+            faceEmbeddingSets = listOf(listOf(shadedRaw, shadedLifted)),
+            castGallery = gallery,
+        )
+        assertEquals(listOf("connie"), matches.map { it.key })
+    }
+
+    @Test
+    fun cropRgbaRegionAndPortraitIdentityKeyBehaveCorrectly() {
+        val w = 4
+        val h = 4
+        val rgba = ByteArray(w * h * 4) { it.toByte() }
+        val crop = assertNotNull(cropRgbaRegion(rgba, w, h, x0 = 1, y0 = 2, cropW = 2, cropH = 2))
+        assertEquals(2 * 2 * 4, crop.size)
+        // First pixel of crop must equal pixel (1, 2) of source.
+        val srcOffset = (2 * w + 1) * 4
+        assertEquals(rgba[srcOffset], crop[0])
+        assertEquals(rgba[srcOffset + 1], crop[1])
+        assertEquals(rgba[srcOffset + 2], crop[2])
+
+        assertEquals(
+            portraitIdentityKey("https://image.tmdb.org/t/p/w185/abcDEF123.jpg"),
+            portraitIdentityKey("https://image.tmdb.org/t/p/w342/abcDEF123.jpg"),
+        )
+    }
 }

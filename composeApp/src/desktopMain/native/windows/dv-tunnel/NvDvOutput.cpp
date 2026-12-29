@@ -16,8 +16,10 @@
 #include <NvApiDriverSettings.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -26,6 +28,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace NUVIODV
@@ -123,9 +126,35 @@ std::mutex gRefusalLock;
 std::string gLastRefusal;
 
 std::mutex gPreEnterHdrLock;
+std::condition_variable gPreColourCv;
+std::thread gPreColourThread;
+bool gPreColourCancel = false;
 bool gHasPreTurnedOffHdr = false;
 LUID gPreTurnedOffHdrAdapter{};
 UINT32 gPreTurnedOffHdrId = 0;
+bool gPreSetFixedRefresh = false;
+bool gHasPreSwitchedColour = false;
+NV_COLOR_DATA gPreSwitchedOriginalColour{};
+NvU32 gPreSwitchedColourDisplayId = 0;
+bool gPreColourCommittedAfterHdrOff = false;
+bool gPreSwitchedColourWasNon8Bpc = false;
+std::chrono::steady_clock::time_point gPreSwitchedColourCommittedAt{};
+std::atomic<bool> gHandoffPending{false};
+
+void WaitForPreEnterColourWorker(bool cancelPending)
+{
+  std::thread worker;
+  {
+    std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+    if (cancelPending)
+      gPreColourCancel = true;
+    worker = std::move(gPreColourThread);
+  }
+  if (cancelPending)
+    gPreColourCv.notify_all();
+  if (worker.joinable())
+    worker.join();
+}
 
 void LogMsg(int level, const std::string& msg)
 {
@@ -603,14 +632,19 @@ NvAPI_Status SetColourInCurrentMode(const std::wstring& gdiName,
   return status;
 }
 
-void PowerCycleDisplay(HWND topLevel)
+void PowerCycleDisplay(HWND topLevel,
+                       NvU32 displayId,
+                       const DisplayTarget& target,
+                       DWORD preDelayMs = 2000)
 {
-  Sleep(2000);
+  if (preDelayMs > 0)
+    Sleep(preDelayMs);
   DWORD_PTR result = 0;
   if (topLevel && !SendMessageTimeoutW(topLevel, WM_SYSCOMMAND, SC_MONITORPOWER, 2,
                                        SMTO_ABORTIFHUNG, 2000, &result))
     LogMsg(NUVIO_DV_LOG_WARNING, "Dolby Vision output: turning the display off failed.");
   Sleep(2000);
+  const auto wakeStart = std::chrono::steady_clock::now();
   INPUT move[2]{};
   move[0].type = move[1].type = INPUT_MOUSE;
   move[0].mi.dwFlags = move[1].mi.dwFlags = MOUSEEVENTF_MOVE;
@@ -618,7 +652,55 @@ void PowerCycleDisplay(HWND topLevel)
   move[1].mi.dx = -1;
   if (SendInput(2, move, sizeof(INPUT)) != 2)
     LogMsg(NUVIO_DV_LOG_WARNING, "Dolby Vision output: turning the display on again failed.");
-  Sleep(3000);
+
+  // Keep a safe minimum floor so HDMI power-on re-training starts before polling, then
+  // proceed as soon as the link reports active HDMI timing, 8 bpc RGB, and VRR off cleanly
+  // twice in a row (capped at the original 3000 ms wait).
+  Sleep(1300);
+  unsigned readyStreak = 0;
+  while (true)
+  {
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - wakeStart)
+                               .count();
+    const ActiveDisplay cur = GetActiveDisplay(target);
+    NV_TIMING_INPUT tin{};
+    tin.version = NV_TIMING_INPUT_VER;
+    tin.type = NV_TIMING_OVERRIDE_CURRENT;
+    NV_TIMING timing{};
+    const bool timingOk =
+        NvAPI_DISP_GetTiming(displayId, &tin, &timing) == NVAPI_OK && timing.HVisible > 0 &&
+        timing.pclk > 0;
+    const auto col = GetColour(displayId);
+    const bool colOk =
+        col && col->data.bpc == NV_BPC_8 && col->data.colorFormat == NV_COLOR_FORMAT_RGB;
+    NV_GET_VRR_INFO vrr{};
+    vrr.version = NV_GET_VRR_INFO_VER;
+    const NvAPI_Status vrrSt = NvAPI_Disp_GetVRRInfo(displayId, &vrr);
+    const bool vrrClear = (vrrSt != NVAPI_OK) || !vrr.bIsVRRPossible || !vrr.bIsDisplayInVRRMode;
+    if (cur.hdmi && cur.width > 0 && cur.refresh > 0.0 && timingOk && colOk && vrrClear)
+    {
+      if (++readyStreak >= 2)
+      {
+        LogMsg(NUVIO_DV_LOG_INFO,
+               "Dolby Vision output: display link ready after power-cycle wake (" +
+                   std::to_string(elapsedMs) + " ms).");
+        return;
+      }
+    }
+    else
+    {
+      readyStreak = 0;
+    }
+    if (elapsedMs >= 3000)
+    {
+      LogMsg(NUVIO_DV_LOG_WARNING,
+             "Dolby Vision output: power-cycle wake poll hit 3000 ms cap (vrrClear=" +
+                 std::string(vrrClear ? "1" : "0") + "); continuing.");
+      return;
+    }
+    Sleep(50);
+  }
 }
 
 bool WaitForVrrExit(NvU32 displayId, const std::function<void()>& presentBlack)
@@ -627,7 +709,7 @@ bool WaitForVrrExit(NvU32 displayId, const std::function<void()>& presentBlack)
   bool seen = false;
   bool inVrr = false;
   unsigned clear = 0;
-  for (unsigned attempt = 0; attempt < 40 && clear < 4; ++attempt)
+  for (unsigned attempt = 0; attempt < 140; ++attempt)
   {
     NV_GET_VRR_INFO vrr{};
     vrr.version = NV_GET_VRR_INFO_VER;
@@ -641,9 +723,12 @@ bool WaitForVrrExit(NvU32 displayId, const std::function<void()>& presentBlack)
       seen |= inVrr;
       clear = inVrr ? 0 : clear + 1;
     }
+    const unsigned requiredClear = seen ? 3u : 2u;
+    if (clear >= requiredClear)
+      break;
     if (presentBlack)
       presentBlack();
-    Sleep(50);
+    Sleep(25);
   }
   if (inVrr)
     LogMsg(NUVIO_DV_LOG_ERROR,
@@ -743,12 +828,12 @@ bool EndDriverDolbyVision(NvU32 displayId)
 {
   if (RunExitHelperProcess(displayId))
   {
-    for (unsigned attempt = 0; attempt < 10; ++attempt)
+    for (unsigned attempt = 0; attempt < 20; ++attempt)
     {
       const auto hdr = GetHdr(displayId);
       if (hdr && hdr->hdrMode == NV_HDR_MODE_OFF)
         return true;
-      Sleep(50);
+      Sleep(25);
     }
   }
   LogMsg(NUVIO_DV_LOG_WARNING,
@@ -865,7 +950,7 @@ bool ApplyHdmiVicTiming(NvU32 displayId, const HdmiVicFormat& format)
     return false;
   }
 
-  for (unsigned attempt = 0; attempt < 20; ++attempt)
+  for (unsigned attempt = 0; attempt < 80; ++attempt)
   {
     const auto current = GetTiming(displayId, NV_TIMING_OVERRIDE_CURRENT);
     if (current && (current->etc.status & 0xffff) == DOLBY_VISION_TIMING_STATUS)
@@ -878,7 +963,7 @@ bool ApplyHdmiVicTiming(NvU32 displayId, const HdmiVicFormat& format)
       LogMsg(NUVIO_DV_LOG_INFO, buf);
       return true;
     }
-    Sleep(100);
+    Sleep(25);
   }
   LogMsg(NUVIO_DV_LOG_ERROR, "Dolby Vision output: HDMI_VIC 0 timing was not applied.");
   return false;
@@ -1105,17 +1190,237 @@ void CNvDvOutput::SetFixedRefreshProfile(bool enable)
   NvAPI_Unload();
 }
 
-void CNvDvOutput::RestorePendingPreEnterHdr()
+void CNvDvOutput::SetHandoffPending(bool pending)
 {
-  DisplayTarget target{};
+  gHandoffPending.store(pending);
+}
+
+bool CNvDvOutput::IsHandoffPending()
+{
+  return gHandoffPending.load();
+}
+
+bool CNvDvOutput::HasPendingPreEnterState()
+{
+  std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+  return gHasPreTurnedOffHdr || gHasPreSwitchedColour || gPreColourCommittedAfterHdrOff ||
+         gPreSetFixedRefresh || gPreColourThread.joinable();
+}
+
+bool CNvDvOutput::PrepareBeforeVo(HWND hwnd)
+{
+  if (!hwnd || !IsWindow(hwnd))
+    return false;
+  CNvDvOutput probe;
+  probe.SetWindow(hwnd);
+  if (!probe.IsFullscreenUncovered(nullptr, false))
+    return false;
+
+  const std::wstring gdiName = DisplayNameForWindow(hwnd);
+  if (gdiName.empty())
+    return false;
+  const auto targetOpt = FindTarget(gdiName);
+  if (!targetOpt || !GetActiveDisplay(*targetOpt).hdmi)
+    return false;
+
+  // Finish any prior pre-enter colour worker before touching NVAPI.
+  WaitForPreEnterColourWorker(true);
+
+  const auto preDisplay = OpenDisplay(gdiName, false);
+  if (!preDisplay)
+    return false;
+
+  NV_GET_VRR_INFO vrr{};
+  vrr.version = NV_GET_VRR_INFO_VER;
+  const bool needsFixedRefresh =
+      NvAPI_Disp_GetVRRInfo(*preDisplay, &vrr) == NVAPI_OK && vrr.bIsVRRPossible &&
+      (vrr.bIsVRREnabled || vrr.bIsDisplayInVRRMode);
+  NvAPI_Unload();
+
+  bool turnedHdrOffHere = false;
+  if (IsWindowsHdrOn(*targetOpt))
+  {
+    LogMsg(NUVIO_DV_LOG_INFO,
+           "Dolby Vision output: pre-turning Windows HDR off before mpv VO init.");
+    if (SetWindowsHdrState(*targetOpt, false))
+    {
+      {
+        std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+        gPreTurnedOffHdrAdapter = targetOpt->adapterId;
+        gPreTurnedOffHdrId = targetOpt->id;
+        gHasPreTurnedOffHdr = true;
+      }
+      SaveHdrState(*targetOpt);
+      for (unsigned attempt = 0; attempt < 120; ++attempt)
+      {
+        if (!IsWindowsHdrOn(*targetOpt))
+          break;
+        Sleep(25);
+      }
+      turnedHdrOffHere = true;
+    }
+  }
+
+  bool fixedRefreshSet = false;
+  if (needsFixedRefresh)
+  {
+    const FixedRefreshEnsureResult fr = EnsureFixedRefreshProfileForDv();
+    if (fr == FixedRefreshEnsureResult::CREATED_NUVIO_PROFILE ||
+        fr == FixedRefreshEnsureResult::ALREADY_NUVIO_PROFILE)
+    {
+      std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+      gPreSetFixedRefresh = true;
+      fixedRefreshSet = true;
+    }
+  }
+
+  // Run the 350 ms post-HDR-off settle + 8 bpc RGB commit on a background worker so mpv's
+  // demuxer/seek and WebView2 initialization overlap with the ~1.3 s NVIDIA colour switch.
+  const DisplayTarget targetCopy = *targetOpt;
   {
     std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
-    if (!gHasPreTurnedOffHdr)
-      return;
-    target.adapterId = gPreTurnedOffHdrAdapter;
-    target.id = gPreTurnedOffHdrId;
-    gHasPreTurnedOffHdr = false;
+    gPreColourCancel = false;
+    gPreColourThread = std::thread(
+        [gdiName, targetCopy, turnedHdrOffHere]()
+        {
+          if (turnedHdrOffHere)
+          {
+            std::unique_lock<std::mutex> lk(gPreEnterHdrLock);
+            if (gPreColourCv.wait_for(lk, std::chrono::milliseconds(350),
+                                      [] { return gPreColourCancel; }))
+              return;
+          }
+          {
+            std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
+            if (gPreColourCancel)
+              return;
+          }
+          if (IsWindowsHdrOn(targetCopy))
+            return;
+          const auto colDisplay = OpenDisplay(gdiName, false);
+          if (!colDisplay)
+            return;
+          const auto colour = GetColour(*colDisplay);
+          if (colour && (colour->data.bpc != NV_BPC_8 ||
+                         colour->data.colorFormat != NV_COLOR_FORMAT_RGB))
+          {
+            NV_COLOR_DATA tunnel = *colour;
+            tunnel.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+            tunnel.data.colorFormat = NV_COLOR_FORMAT_RGB;
+            tunnel.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+            tunnel.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+            tunnel.data.bpc = NV_BPC_8;
+            SaveColour(*colour);
+            const NvAPI_Status st = SetColourInCurrentMode(gdiName, *colDisplay, tunnel);
+            if (st == NVAPI_OK)
+            {
+              std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
+              gHasPreSwitchedColour = true;
+              gPreSwitchedOriginalColour = *colour;
+              gPreSwitchedColourDisplayId = *colDisplay;
+              gPreSwitchedColourWasNon8Bpc = (colour->data.bpc != NV_BPC_8);
+              gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+              LogMsg(NUVIO_DV_LOG_INFO,
+                     "Dolby Vision output: background pre-switch to 8 bpc RGB complete.");
+            }
+            else
+            {
+              DeleteFileW(SavedColourFile().c_str());
+              LogMsg(NUVIO_DV_LOG_WARNING,
+                     "Dolby Vision output: background 8 bpc RGB switch failed (" +
+                         std::to_string(static_cast<int>(st)) + "); will retry in Enter().");
+            }
+          }
+          else if (colour && turnedHdrOffHere)
+          {
+            NV_COLOR_DATA tenBpc = *colour;
+            tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+            tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
+            tenBpc.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+            tenBpc.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+            tenBpc.data.bpc = NV_BPC_10;
+            NV_COLOR_DATA eightBpc = tenBpc;
+            eightBpc.data.bpc = NV_BPC_8;
+            const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, *colDisplay, tenBpc);
+            if (st10 == NVAPI_OK)
+            {
+              {
+                std::unique_lock<std::mutex> lk(gPreEnterHdrLock);
+                gPreColourCv.wait_for(lk, std::chrono::milliseconds(200),
+                                      [] { return gPreColourCancel; });
+              }
+              const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, *colDisplay, eightBpc);
+              if (st8 == NVAPI_OK)
+              {
+                std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
+                gPreColourCommittedAfterHdrOff = true;
+                gPreSwitchedColourWasNon8Bpc = true;
+                gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+                LogMsg(NUVIO_DV_LOG_INFO,
+                       "Dolby Vision output: background 10 bpc -> 8 bpc RGB pulse complete.");
+              }
+            }
+          }
+          NvAPI_Unload();
+        });
   }
+
+  LogMsg(NUVIO_DV_LOG_INFO,
+         "Dolby Vision output: pre-prepared before VO (hdrOff=" +
+             std::string(turnedHdrOffHere ? "1" : "0") +
+             " fixedRefresh=" + std::string(fixedRefreshSet ? "1" : "0") + ").");
+  return true;
+}
+
+void CNvDvOutput::RestorePendingPreEnterHdr()
+{
+  if (gHandoffPending.load())
+    return;
+  WaitForPreEnterColourWorker(true);
+  bool restoreHdr = false;
+  DisplayTarget target{};
+  bool restoreColour = false;
+  NV_COLOR_DATA originalColour{};
+  NvU32 colourDisplayId = 0;
+  bool clearFixedRefresh = false;
+  {
+    std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+    if (gHasPreTurnedOffHdr)
+    {
+      restoreHdr = true;
+      target.adapterId = gPreTurnedOffHdrAdapter;
+      target.id = gPreTurnedOffHdrId;
+      gHasPreTurnedOffHdr = false;
+    }
+    if (gHasPreSwitchedColour)
+    {
+      restoreColour = true;
+      originalColour = gPreSwitchedOriginalColour;
+      colourDisplayId = gPreSwitchedColourDisplayId;
+      gHasPreSwitchedColour = false;
+    }
+    if (gPreSetFixedRefresh)
+    {
+      clearFixedRefresh = true;
+      gPreSetFixedRefresh = false;
+    }
+    gPreColourCommittedAfterHdrOff = false;
+    gPreSwitchedColourWasNon8Bpc = false;
+  }
+  if (clearFixedRefresh)
+    SetFixedRefreshProfile(false);
+  if (restoreColour)
+  {
+    LogMsg(NUVIO_DV_LOG_INFO,
+           "Dolby Vision output: restoring display colour switched before VO reinit.");
+    if (NvAPI_Initialize() == NVAPI_OK)
+    {
+      RestoreColour(colourDisplayId, originalColour);
+      NvAPI_Unload();
+    }
+  }
+  if (!restoreHdr)
+    return;
   LogMsg(NUVIO_DV_LOG_INFO, "Dolby Vision output: restoring Windows HDR turned off before VO reinit.");
   if (RestoreWindowsHdrReliably(target))
   {
@@ -1458,6 +1763,14 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
   const auto targetOpt = FindTarget(gdiName);
   if (!targetOpt || !GetActiveDisplay(*targetOpt).hdmi)
     return PreEnterFixedRefreshStatus::READY;
+  {
+    std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+    if (gPreSetFixedRefresh && !IsWindowsHdrOn(*targetOpt))
+    {
+      m_impl->fixedRefreshProfileApplied = true;
+      return PreEnterFixedRefreshStatus::READY;
+    }
+  }
   const auto preDisplay = OpenDisplay(gdiName, false);
   if (!preDisplay)
     return PreEnterFixedRefreshStatus::READY;
@@ -1470,6 +1783,7 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
   NvAPI_Unload();
 
   bool needsVoReinit = false;
+  bool turnedHdrOffHere = false;
 
   // Turn Windows HDR off BEFORE recreating mpv's VO so the recreated D3D11 device and DXGI
   // swapchain start cleanly in SDR (required alongside 8 bpc commit + PowerCycleDisplay for
@@ -1487,13 +1801,14 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
         gHasPreTurnedOffHdr = true;
       }
       SaveHdrState(*targetOpt);
-      for (unsigned attempt = 0; attempt < 60; ++attempt)
+      for (unsigned attempt = 0; attempt < 120; ++attempt)
       {
         if (!IsWindowsHdrOn(*targetOpt))
           break;
-        Sleep(50);
+        Sleep(25);
       }
-      Sleep(300);
+      Sleep(350);
+      turnedHdrOffHere = true;
       needsVoReinit = true;
     }
   }
@@ -1509,6 +1824,74 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
     else if (fr == FixedRefreshEnsureResult::ALREADY_NUVIO_PROFILE)
     {
       m_impl->fixedRefreshProfileApplied = true;
+    }
+  }
+
+  // Commit the 8 bpc RGB colour switch right before VO reinit so the NVIDIA colour settle
+  // window overlaps with mpv VO teardown/recreation + WebView2/WGC upgrade instead of
+  // running serially afterwards inside Enter().
+  if (needsVoReinit && !IsWindowsHdrOn(*targetOpt))
+  {
+    const auto colDisplay = OpenDisplay(gdiName, false);
+    if (colDisplay)
+    {
+      const auto colour = GetColour(*colDisplay);
+      if (colour && (colour->data.bpc != NV_BPC_8 || colour->data.colorFormat != NV_COLOR_FORMAT_RGB))
+      {
+        NV_COLOR_DATA tunnel = *colour;
+        tunnel.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+        tunnel.data.colorFormat = NV_COLOR_FORMAT_RGB;
+        tunnel.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+        tunnel.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+        tunnel.data.bpc = NV_BPC_8;
+        SaveColour(*colour);
+        const NvAPI_Status st = SetColourInCurrentMode(gdiName, *colDisplay, tunnel);
+        if (st == NVAPI_OK)
+        {
+          std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+          gHasPreSwitchedColour = true;
+          gPreSwitchedOriginalColour = *colour;
+          gPreSwitchedColourDisplayId = *colDisplay;
+          gPreSwitchedColourWasNon8Bpc = (colour->data.bpc != NV_BPC_8);
+          gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+          LogMsg(NUVIO_DV_LOG_INFO,
+                 "Dolby Vision output: pre-switched display colour to 8 bpc RGB before VO reinit.");
+        }
+        else
+        {
+          DeleteFileW(SavedColourFile().c_str());
+          LogMsg(NUVIO_DV_LOG_WARNING,
+                 "Dolby Vision output: pre-enter 8 bpc RGB switch failed (" +
+                     std::to_string(static_cast<int>(st)) + "); will retry in Enter().");
+        }
+      }
+      else if (colour && turnedHdrOffHere)
+      {
+        NV_COLOR_DATA tenBpc = *colour;
+        tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+        tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
+        tenBpc.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+        tenBpc.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+        tenBpc.data.bpc = NV_BPC_10;
+        NV_COLOR_DATA eightBpc = tenBpc;
+        eightBpc.data.bpc = NV_BPC_8;
+        const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, *colDisplay, tenBpc);
+        if (st10 == NVAPI_OK)
+        {
+          Sleep(200);
+          const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, *colDisplay, eightBpc);
+          if (st8 == NVAPI_OK)
+          {
+            std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+            gPreColourCommittedAfterHdrOff = true;
+            gPreSwitchedColourWasNon8Bpc = true;
+            gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+            LogMsg(NUVIO_DV_LOG_INFO,
+                   "Dolby Vision output: pre-pulsed 10 bpc -> 8 bpc RGB before VO reinit.");
+          }
+        }
+      }
+      NvAPI_Unload();
     }
   }
 
@@ -1562,6 +1945,9 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
     return false;
   }
 
+  // Wait for any background pre-VO 8 bpc commit to finish before querying or touching NVAPI.
+  WaitForPreEnterColourWorker(false);
+
   // Before touching Windows HDR or display timings, check whether G-SYNC/VRR is active on this
   // display and requires the per-app Fixed Refresh DRS profile. NVIDIA reads VRR_APP_OVERRIDE
   // when the D3D11 device/swapchain is created, so if we just created the profile now, return
@@ -1613,16 +1999,46 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
     }
   }
 
-  // Adopt any Windows HDR state that EnsureFixedRefreshBeforeEnter() turned off before
-  // VO reinit so Leave(true) always restores it on exit or error.
+  // Adopt any Windows HDR and 8 bpc colour state that PrepareBeforeVo() /
+  // EnsureFixedRefreshBeforeEnter() applied before VO init so Leave(true) always restores it.
+  bool adoptedPreColourSwitch = false;
+  bool preColourWasNon8Bpc = false;
+  std::chrono::steady_clock::time_point preColourCommittedAt{};
   {
     std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+    if (gPreSetFixedRefresh)
+    {
+      d.fixedRefreshProfileApplied = true;
+      gPreSetFixedRefresh = false;
+    }
     if (gHasPreTurnedOffHdr && !d.turnedWindowsHdrOff)
     {
       d.turnedWindowsHdrOff = true;
       d.hdrOffTarget.adapterId = gPreTurnedOffHdrAdapter;
       d.hdrOffTarget.id = gPreTurnedOffHdrId;
       gHasPreTurnedOffHdr = false;
+    }
+    if (gHasPreSwitchedColour && !d.originalColour)
+    {
+      d.originalColour = gPreSwitchedOriginalColour;
+      d.colourDisplayId = gPreSwitchedColourDisplayId;
+      adoptedPreColourSwitch = true;
+      preColourWasNon8Bpc = gPreSwitchedColourWasNon8Bpc;
+      preColourCommittedAt = gPreSwitchedColourCommittedAt;
+      gHasPreSwitchedColour = false;
+      gPreSwitchedColourWasNon8Bpc = false;
+    }
+    if (gPreColourCommittedAfterHdrOff)
+    {
+      d.colourCommittedAfterHdrOff = true;
+      if (!adoptedPreColourSwitch)
+      {
+        adoptedPreColourSwitch = true;
+        preColourWasNon8Bpc = gPreSwitchedColourWasNon8Bpc;
+        preColourCommittedAt = gPreSwitchedColourCommittedAt;
+      }
+      gPreColourCommittedAfterHdrOff = false;
+      gPreSwitchedColourWasNon8Bpc = false;
     }
   }
 
@@ -1637,11 +2053,11 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
       d.hdrOffTarget = *targetOpt;
       turnedWindowsHdrOffHere = true;
       SaveHdrState(*targetOpt);
-      for (unsigned attempt = 0; attempt < 60; ++attempt)
+      for (unsigned attempt = 0; attempt < 120; ++attempt)
       {
         if (!IsWindowsHdrOn(*targetOpt))
           break;
-        Sleep(50);
+        Sleep(25);
       }
     }
     else
@@ -1666,7 +2082,7 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
   std::optional<NV_TIMING> timing;
   bool hdrReady = false;
   bool retainedReplay = false;
-  for (unsigned attempt = 0; attempt < 50; ++attempt)
+  for (unsigned attempt = 0; attempt < 100; ++attempt)
   {
     hdr = GetHdr(d.displayId);
     timing = GetTiming(d.displayId, NV_TIMING_OVERRIDE_CURRENT);
@@ -1682,7 +2098,7 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
         break;
       }
     }
-    Sleep(50);
+    Sleep(25);
   }
   if (!hdrReady || !hdr)
   {
@@ -1702,8 +2118,57 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
   if (turnedWindowsHdrOffHere)
     Sleep(500);
 
+  // If EnsureFixedRefreshBeforeEnter() already committed 8 bpc RGB before VO reinit, verify
+  // the link is still 8 bpc RGB and credit the VO reinit elapsed time against the settle wait.
+  if (adoptedPreColourSwitch)
+  {
+    const auto curColour = GetColour(d.displayId);
+    const bool still8BitRgb = curColour && curColour->data.bpc == NV_BPC_8 &&
+                              curColour->data.colorFormat == NV_COLOR_FORMAT_RGB;
+    if (!still8BitRgb)
+    {
+      LogMsg(NUVIO_DV_LOG_WARNING,
+             "Dolby Vision output: display colour changed during VO reinit; re-applying 8 bpc RGB.");
+      adoptedPreColourSwitch = false;
+      d.originalColour.reset();
+      d.colourCommittedAfterHdrOff = false;
+    }
+    else if (preColourWasNon8Bpc)
+    {
+      const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - preColourCommittedAt)
+                                 .count();
+      const double targetRate = static_cast<double>(format->numerator) / format->denominator;
+      if (targetRate > 24.5)
+      {
+        const DWORD remainingPre = elapsedMs >= 2000 ? 0u : static_cast<DWORD>(2000 - elapsedMs);
+        LogMsg(NUVIO_DV_LOG_INFO,
+               "Dolby Vision output: power-cycling display link for >24.5 Hz DV after pre-enter "
+               "8 bpc switch (elapsed=" +
+                   std::to_string(elapsedMs) + "ms, preDelay=" + std::to_string(remainingPre) +
+                   "ms).");
+        HWND topLevel = GetAncestor(d.window, GA_ROOT);
+        PowerCycleDisplay(topLevel ? topLevel : d.window, d.displayId, d.target, remainingPre);
+      }
+      else if (elapsedMs < 2500)
+      {
+        const DWORD remaining = static_cast<DWORD>(2500 - elapsedMs);
+        LogMsg(NUVIO_DV_LOG_INFO,
+               "Dolby Vision output: waiting " + std::to_string(remaining) +
+                   "ms for pre-enter 8 bpc settle (elapsed=" + std::to_string(elapsedMs) + "ms).");
+        Sleep(remaining);
+      }
+      else
+      {
+        LogMsg(NUVIO_DV_LOG_INFO,
+               "Dolby Vision output: pre-enter 8 bpc settle already satisfied (elapsed=" +
+                   std::to_string(elapsedMs) + "ms).");
+      }
+    }
+  }
+
   // Ensure output colour is 8 bpc RGB before applying the HDMI_VIC timing.
-  if (!d.originalColour)
+  if (!adoptedPreColourSwitch && !d.originalColour)
   {
     const auto colour = GetColour(d.displayId);
     {
@@ -1745,7 +2210,7 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
         LogMsg(NUVIO_DV_LOG_INFO,
                "Dolby Vision output: power-cycling display link for >24.5 Hz DV after 10/12 bpc -> 8 bpc switch.");
         HWND topLevel = GetAncestor(d.window, GA_ROOT);
-        PowerCycleDisplay(topLevel ? topLevel : d.window);
+        PowerCycleDisplay(topLevel ? topLevel : d.window, d.displayId, d.target);
       }
       else
       {
@@ -1784,7 +2249,7 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
                  "Dolby Vision output: power-cycling display link for >24.5 Hz DV after 10 -> 8 "
                  "bpc pulse.");
           HWND topLevel = GetAncestor(d.window, GA_ROOT);
-          PowerCycleDisplay(topLevel ? topLevel : d.window);
+          PowerCycleDisplay(topLevel ? topLevel : d.window, d.displayId, d.target);
         }
         else
         {
@@ -1826,13 +2291,13 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
 
   bool ready = false;
   double refresh = 0.0;
-  for (unsigned attempt = 0; attempt < 20 && !ready; ++attempt)
+  for (unsigned attempt = 0; attempt < 80 && !ready; ++attempt)
   {
     const ActiveDisplay disp = GetActiveDisplay(d.target);
     refresh = disp.refresh;
     ready = disp.format && std::abs(refresh - static_cast<double>(numerator) / denominator) < 0.01;
     if (!ready)
-      Sleep(100);
+      Sleep(25);
   }
   if (!ready)
   {
@@ -1943,10 +2408,18 @@ void CNvDvOutput::Leave(bool restoreDisplayExtras,
     d.initialized = false;
   }
 
+  const bool handoffToNextDv = restoreDisplayExtras && gHandoffPending.load();
   if (d.fixedRefreshProfileApplied)
   {
-    if (!d.keepFixedRefreshAcrossLeave)
+    if (handoffToNextDv)
+    {
+      std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+      gPreSetFixedRefresh = true;
+    }
+    else if (!d.keepFixedRefreshAcrossLeave)
+    {
       SetFixedRefreshProfile(false);
+    }
     d.fixedRefreshProfileApplied = false;
   }
   d.keepFixedRefreshAcrossLeave = false;
@@ -1958,7 +2431,43 @@ void CNvDvOutput::Leave(bool restoreDisplayExtras,
       restoreSwapChain();
   }
 
-  if (restoreDisplayExtras)
+  if (handoffToNextDv)
+  {
+    bool transferredAny = false;
+    {
+      std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+      if (d.turnedWindowsHdrOff)
+      {
+        gPreTurnedOffHdrAdapter = d.hdrOffTarget.adapterId;
+        gPreTurnedOffHdrId = d.hdrOffTarget.id;
+        gHasPreTurnedOffHdr = true;
+        d.turnedWindowsHdrOff = false;
+        transferredAny = true;
+      }
+      if (d.originalColour)
+      {
+        gPreSwitchedOriginalColour = *d.originalColour;
+        gPreSwitchedColourDisplayId = d.colourDisplayId;
+        gHasPreSwitchedColour = true;
+        gPreSwitchedColourWasNon8Bpc = (d.originalColour->data.bpc != NV_BPC_8);
+        gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+        d.originalColour.reset();
+        transferredAny = true;
+      }
+      if (d.colourCommittedAfterHdrOff)
+      {
+        gPreColourCommittedAfterHdrOff = true;
+        d.colourCommittedAfterHdrOff = false;
+        transferredAny = true;
+      }
+    }
+    if (transferredAny)
+    {
+      LogMsg(NUVIO_DV_LOG_INFO,
+             "Dolby Vision output: handing off display state to next DV session (skipping HDR restore).");
+    }
+  }
+  else if (restoreDisplayExtras)
   {
     if (d.originalColour)
     {

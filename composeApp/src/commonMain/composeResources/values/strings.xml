@@ -2130,6 +2130,12 @@
     <string name="settings_playback_pause_overlay_description">Show what you're watching a few seconds into a pause.</string>
     <string name="settings_playback_pause_overlay_xray">Identify Cast in Scene (X-Ray)</string>
     <string name="settings_playback_pause_overlay_xray_description">Recognise cast members on screen when paused and bring them to the front of the pause overlay.</string>
+    <string name="settings_playback_pause_overlay_xray_mode_off">Off</string>
+    <string name="settings_playback_pause_overlay_xray_mode_off_desc">Show the title's normal cast order on the pause overlay without scanning video frames.</string>
+    <string name="settings_playback_pause_overlay_xray_mode_local">On-device</string>
+    <string name="settings_playback_pause_overlay_xray_mode_local_desc">Recognise cast members locally on this PC when paused. Nothing leaves your device.</string>
+    <string name="settings_playback_pause_overlay_xray_mode_online">Online (Slokker)</string>
+    <string name="settings_playback_pause_overlay_xray_mode_online_desc">Uses Slokker's X-Ray server (Cast: TMDB, TVmaze). Sends title IDs on start and a paused frame only when you click Identify Cast or press X; falls back to on-device if unreachable.</string>
     <string name="settings_playback_section_subtitle_audio">SUBTITLE AND AUDIO</string>
     <string name="settings_playback_section_subtitle_rendering">SUBTITLE RENDERING</string>
     <string name="settings_playback_selected_count">%1$d selected</string>

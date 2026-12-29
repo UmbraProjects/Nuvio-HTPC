@@ -257,6 +257,7 @@ internal class NativePlayerController(
         sourceAudioUrl: String?,
         sourceHeaders: Map<String, String>,
         mediaTitle: String = "",
+        dolbyVisionHint: Boolean = false,
         playWhenReady: Boolean,
         initialPositionMs: Long,
         initialProgressFraction: Float = 0f,
@@ -403,6 +404,7 @@ internal class NativePlayerController(
                             initialPlaybackSpeed = initialPlaybackSpeed,
                             animeSvpEnabled = animeSvpEnabled && PlayerSettingsRepository.uiState.value.desktopAnimeSvpEnabled,
                             persistedTrackPreference = persistedTrackPreference,
+                            dolbyVisionHint = dolbyVisionHint,
                         ),
                     )
                 }
@@ -558,52 +560,69 @@ internal class NativePlayerController(
                     // Replacement is intentionally sequential. Both operations remain on this
                     // worker, so a slow native shutdown delays the next stream without freezing
                     // Compose or allowing shared mpv dependencies to tear down under a new player.
-                    if (previousHandle != 0L) {
-                        runCatching { NativePlayerBridge.dispose(previousHandle) }
-                    }
-                    if (pending.tracePlaybackStart && reuseHandle == 0L) PlaybackStartTrace.mark("nativeAttachThread")
-                    if (disposed || generation != attachGeneration.get()) {
-                        return@synchronized
+                    val dvHandoffArmed = previousHandle != 0L &&
+                        DesktopHostOs.current == DesktopHostOs.WINDOWS &&
+                        pending.extraMpvOptions.contains("@nuvio-dv-tunnel=1") &&
+                        pending.extraMpvOptions.contains("@nuvio-dv-hint=1") &&
+                        !pending.extraMpvOptions.contains("@nuvio-dv-tonemap-bypass=1")
+                    if (dvHandoffArmed) {
+                        runCatching { NativePlayerBridge.setDolbyVisionHandoffPending(true) }
                     }
                     var newHandle = 0L
-                    // Each native instance gets a generation-bound sink. The outgoing player is
-                    // intentionally disposed asynchronously, so its final EOF/error callbacks can
-                    // otherwise arrive after a replacement has attached and mutate the new session.
-                    val generationEventSink = NativePlayerEventSink { type, value ->
-                        SwingUtilities.invokeLater {
-                            if (!disposed && generation == attachGeneration.get()) {
-                                handlePlayerEvent(type, value)
-                            }
+                    try {
+                        if (previousHandle != 0L) {
+                            runCatching { NativePlayerBridge.dispose(previousHandle) }
                         }
-                    }
-                    val result = runCatching {
-                        newHandle = NativePlayerBridge.create(
-                            hostViewPtr = hostViewPtr,
-                            sourceUrl = withMpvFilenameHint(mpvSourceUrl, pending.mediaTitle),
-                            sourceAudioUrl = mpvAudioUrl,
-                            headerLines = pending.headerLines.toTypedArray(),
-                            playWhenReady = pending.playWhenReady,
-                            initialPositionMs = pending.initialPositionMs,
-                            initialProgressFraction = pending.initialProgressFraction.toDouble(),
-                            controlsPageUrl = pending.controlsPageUrl,
-                            nvidiaRtxSuperResolutionEnabled = pending.nvidiaRtxSuperResolutionEnabled,
-                            nvidiaRtxHdrEnabled = pending.nvidiaRtxHdrEnabled,
-                            isAnimeContent = pending.isAnimeContent,
-                            animeSvpFilter = pending.animeSvpFilter,
-                            extraMpvOptions = (pending.extraMpvOptions + iptvClearKeyOptions).toTypedArray(),
-                            eventSink = generationEventSink,
-                        )
-                        if (newHandle == 0L) error("Native player did not return a handle.")
-                    }
-                    result.onFailure { error ->
-                        if (!disposed && generation == attachGeneration.get()) {
+                        if (pending.tracePlaybackStart && reuseHandle == 0L) PlaybackStartTrace.mark("nativeAttachThread")
+                        if (disposed || generation != attachGeneration.get()) {
+                            return@synchronized
+                        }
+                        // Each native instance gets a generation-bound sink. The outgoing player is
+                        // intentionally disposed asynchronously, so its final EOF/error callbacks can
+                        // otherwise arrive after a replacement has attached and mutate the new session.
+                        val generationEventSink = NativePlayerEventSink { type, value ->
                             SwingUtilities.invokeLater {
                                 if (!disposed && generation == attachGeneration.get()) {
-                                    pending.onError(error.message)
+                                    handlePlayerEvent(type, value)
                                 }
                             }
                         }
-                        return@synchronized
+                        val result = runCatching {
+                            newHandle = NativePlayerBridge.create(
+                                hostViewPtr = hostViewPtr,
+                                sourceUrl = withMpvFilenameHint(mpvSourceUrl, pending.mediaTitle),
+                                sourceAudioUrl = mpvAudioUrl,
+                                headerLines = pending.headerLines.toTypedArray(),
+                                playWhenReady = pending.playWhenReady,
+                                initialPositionMs = pending.initialPositionMs,
+                                initialProgressFraction = pending.initialProgressFraction.toDouble(),
+                                controlsPageUrl = pending.controlsPageUrl,
+                                nvidiaRtxSuperResolutionEnabled = pending.nvidiaRtxSuperResolutionEnabled,
+                                nvidiaRtxHdrEnabled = pending.nvidiaRtxHdrEnabled,
+                                isAnimeContent = pending.isAnimeContent,
+                                animeSvpFilter = pending.animeSvpFilter,
+                                extraMpvOptions = (pending.extraMpvOptions + iptvClearKeyOptions).toTypedArray(),
+                                eventSink = generationEventSink,
+                            )
+                            if (newHandle == 0L) error("Native player did not return a handle.")
+                        }
+                        result.onFailure { error ->
+                            if (!disposed && generation == attachGeneration.get()) {
+                                SwingUtilities.invokeLater {
+                                    if (!disposed && generation == attachGeneration.get()) {
+                                        pending.onError(error.message)
+                                    }
+                                }
+                            }
+                            return@synchronized
+                        }
+                    } finally {
+                        if (dvHandoffArmed) {
+                            runCatching { NativePlayerBridge.setDolbyVisionHandoffPending(false) }
+                            if (newHandle == 0L) {
+                                runCatching { NativePlayerBridge.restorePendingDolbyVisionDisplayState() }
+                            }
+                        }
                     }
                     val keepHandle = synchronized(handleLock) {
                         if (disposed || generation != attachGeneration.get()) {
@@ -1491,6 +1510,23 @@ internal class NativePlayerController(
         val action = controlsState.skipKeyAction
         if (action.isEmpty()) return false
         dispatchKeyboardShortcut(action, 0.0)
+        return true
+    }
+
+    /** Triggers an on-demand Online X-Ray scan when paused and eligible, opening the pause overlay immediately. */
+    fun triggerPauseOverlayXRayScanIfAvailable(): Boolean {
+        val snapshot = controlsState
+        if (!snapshot.pauseOverlay.pauseOverlayEnabled || !snapshot.pauseOverlay.pauseOverlayXRayManualOnly) {
+            return false
+        }
+        if (snapshot.isPlaying || snapshot.isLoading || snapshot.isLocked || snapshot.durationMs <= 0L) {
+            return false
+        }
+        val current = handle.takeIf { it != 0L } ?: return false
+        NativePlayerBridge.runJavaScript(
+            current,
+            "window.nuvioTriggerPauseOverlayXRay && window.nuvioTriggerPauseOverlayXRay()",
+        )
         return true
     }
 
@@ -3146,6 +3182,7 @@ internal fun buildDesktopUserMpvOptions(
     initialPlaybackSpeed: Float,
     animeSvpEnabled: Boolean = false,
     persistedTrackPreference: com.nuvio.app.features.player.PersistedPlayerTrackPreference? = null,
+    dolbyVisionHint: Boolean = false,
 ): List<String> {
     val settings = PlayerSettingsRepository.uiState.value
     return buildList {
@@ -3162,6 +3199,9 @@ internal fun buildDesktopUserMpvOptions(
                 }
                 if (settings.desktopHdrMode == DesktopHdrMode.AlwaysTonemap) {
                     add("@nuvio-dv-tonemap-bypass=1")
+                }
+                if (dolbyVisionHint) {
+                    add("@nuvio-dv-hint=1")
                 }
             }
         }
@@ -3447,7 +3487,8 @@ internal fun mpvOptionsAllowSourceReplacement(liveOptions: List<String>, nextOpt
             option.startsWith(MPV_INITIAL_START_SECONDS_OPTION_PREFIX) ||
             option.startsWith("force-media-title=") ||
             option.startsWith("@nuvio-dv-prefer-60hz=") ||
-            option.startsWith("@nuvio-dv-tonemap-bypass=")
+            option.startsWith("@nuvio-dv-tonemap-bypass=") ||
+            option.startsWith("@nuvio-dv-hint=")
     }
     return instanceLevel(liveOptions) == instanceLevel(nextOptions)
 }
@@ -3551,6 +3592,10 @@ internal fun PlayerControlsState.toControlsJson(
         appendJsonField("pauseOverlayXRayEnabled", pauseOverlay.pauseOverlayXRayEnabled)
         append(',')
         appendJsonField("pauseOverlayXRayScanning", pauseOverlay.pauseOverlayXRayScanning)
+        append(',')
+        appendJsonField("pauseOverlayXRayManualOnly", pauseOverlay.pauseOverlayXRayManualOnly)
+        append(',')
+        appendJsonField("pauseOverlayXRayScanned", pauseOverlay.pauseOverlayXRayScanned)
         append(',')
         appendJsonArrayField("pauseOverlayCast", pauseOverlay.pauseOverlayCast) { appendCastItemJson(it) }
         append(',')

@@ -36,6 +36,18 @@ float3 LinearToPq(float3 l)
   return pow((0.8359375 + 18.8515625 * p) / (1 + 18.6875 * p), 78.84375);
 }
 
+float LinearToPqScalar(float l)
+{
+  float p = pow(max(l, 0.0), 0.1593017578125);
+  return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+
+float PqToLinearScalar(float pq)
+{
+  float p = pow(max(pq, 0.0), 1.0 / 78.84375);
+  return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578125);
+}
+
 float3 Apply(float4 m[3], float3 v)
 {
   return float3(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
@@ -125,11 +137,45 @@ float4 main(float4 pos : SV_Position) : SV_Target
   if (cur.w == 0 && coverage == 0)
     return frame;
 
-  float y = floor(lerp(luma, cur.x, cur.w) + 0.5);
+  // Blend luma in linear optical light (ST 2084 inverse -> Porter-Duff src-over -> ST 2084)
+  // rather than interpolating PQ code values directly, which crushed semi-transparent dark
+  // overlays (HUD vignettes/scrims) ~5x too dark and created a harsh shelf across alpha gradients.
+  float yScale = gToCodes[0].x + gToCodes[0].y + gToCodes[0].z;
+  float y;
+  float cWeight = coverage;
+  if (cur.w >= 0.999)
+  {
+    y = floor(cur.x + 0.5);
+  }
+  else if (cur.w <= 0.0)
+  {
+    y = (float)luma;
+  }
+  else if (yScale > 0.1)
+  {
+    float bgPq = saturate((luma / 4096.0 - gOffset.x) / yScale);
+    float fgPq = saturate((cur.x / 4096.0 - gOffset.x) / yScale);
+    float bgLin = PqToLinearScalar(bgPq);
+    float fgLin = PqToLinearScalar(fgPq);
+    float outLin = bgLin * (1.0 - cur.w) + fgLin * cur.w;
+    float outPq = LinearToPqScalar(outLin);
+    y = floor(4096.0 * (gOffset.x + yScale * outPq) + 0.5);
+    // For pure-black darkening overlays (vignettes/scrims), attenuate chroma proportionally
+    // to the PQ luma drop instead of desaturating by raw alpha so colours stay natural.
+    if (fgPq < 1e-4 && bgPq > 1e-4)
+      cWeight = saturate(1.0 - outPq / bgPq);
+  }
+  else
+  {
+    y = floor(lerp(luma, cur.x, cur.w) + 0.5);
+  }
   float lc = odd ? l.z : l.y;
   float mc = odd ? m.z : m.y;
   float rc = odd ? r.z : r.y;
-  float c = floor(chroma * (1 - coverage) + 0.25 * lc * l.w + 0.5 * mc * m.w + 0.25 * rc * r.w + 0.5);
+  float cAvg = (coverage > 1e-5)
+      ? (0.25 * lc * l.w + 0.5 * mc * m.w + 0.25 * rc * r.w) / coverage
+      : (float)chroma;
+  float c = floor(lerp((float)chroma, cAvg, cWeight) + 0.5);
   luma = (uint)clamp(y, 0, 4095);
   chroma = (uint)clamp(c, 0, 4095);
   if ((uint)p.y * gW + (uint)p.x < gBits)

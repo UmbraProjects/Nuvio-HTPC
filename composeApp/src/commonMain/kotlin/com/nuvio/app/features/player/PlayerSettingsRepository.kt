@@ -94,8 +94,8 @@ data class PlayerSettingsUiState(
     val desktopPauseOverlaySourceEnabled: Boolean = false,
     /** The "You're watching" card a few seconds into a pause. */
     val desktopPauseOverlayEnabled: Boolean = true,
-    /** On-pause face recognition (X-Ray) that surfaces actors currently on screen first. */
-    val desktopPauseOverlayXRayEnabled: Boolean = true,
+    /** On-pause face recognition (X-Ray) mode: Off, on-device Local, or opt-in Online (Slokker). */
+    val desktopPauseOverlayXRayMode: DesktopPauseOverlayXRayMode = DesktopPauseOverlayXRayMode.Local,
     // When true, the desktop speed button / speed keyboard shortcuts step by 0.1 instead of
     // jumping between the coarse preset stages (1, 1.25, 1.5, 2, 3, 4).
     val desktopPlaybackSpeedFineIncrementsEnabled: Boolean = false,
@@ -317,6 +317,9 @@ data class PlayerSettingsUiState(
             desktopLegacyHudEnabled -> DesktopHudLayout.Legacy
             else -> DesktopHudLayout.Standard
         }
+
+    val desktopPauseOverlayXRayEnabled: Boolean
+        get() = desktopPauseOverlayXRayMode != DesktopPauseOverlayXRayMode.Off
 }
 
 object PlayerSettingsRepository {
@@ -342,7 +345,8 @@ object PlayerSettingsRepository {
     private var desktopAlwaysShowClockEnabled = false
     private var desktopPauseOverlaySourceEnabled = false
     private var desktopPauseOverlayEnabled = true
-    private var desktopPauseOverlayXRayEnabled = true
+    private var desktopPauseOverlayXRayMode = DesktopPauseOverlayXRayMode.Local
+    private var desktopPauseOverlayLastActiveXRayMode = DesktopPauseOverlayXRayMode.Local
     private var desktopPlaybackSpeedFineIncrementsEnabled = false
     private var desktopPlayerZoneInput = DesktopPlayerZoneInput.Off
     private var desktopPlayerZoneActions = DesktopPlayerZoneActions()
@@ -511,7 +515,8 @@ object PlayerSettingsRepository {
         desktopAlwaysShowClockEnabled = false
         desktopPauseOverlaySourceEnabled = false
         desktopPauseOverlayEnabled = true
-        desktopPauseOverlayXRayEnabled = true
+        desktopPauseOverlayXRayMode = DesktopPauseOverlayXRayMode.Local
+        desktopPauseOverlayLastActiveXRayMode = DesktopPauseOverlayXRayMode.Local
         desktopPlaybackSpeedFineIncrementsEnabled = false
         desktopPlayerZoneInput = DesktopPlayerZoneInput.Off
         desktopPlayerZoneActions = DesktopPlayerZoneActions()
@@ -691,7 +696,16 @@ object PlayerSettingsRepository {
         desktopAlwaysShowClockEnabled = PlayerSettingsStorage.loadDesktopAlwaysShowClockEnabled() ?: false
         desktopPauseOverlaySourceEnabled = PlayerSettingsStorage.loadDesktopPauseOverlaySourceEnabled() ?: false
         desktopPauseOverlayEnabled = PlayerSettingsStorage.loadDesktopPauseOverlayEnabled() ?: true
-        desktopPauseOverlayXRayEnabled = PlayerSettingsStorage.loadDesktopPauseOverlayXRayEnabled() ?: true
+        desktopPauseOverlayXRayMode = DesktopPauseOverlayXRayMode.fromStorage(
+            PlayerSettingsStorage.loadDesktopPauseOverlayXRayMode(),
+        ) ?: if (PlayerSettingsStorage.loadDesktopPauseOverlayXRayEnabled() == false) {
+            DesktopPauseOverlayXRayMode.Off
+        } else {
+            DesktopPauseOverlayXRayMode.Local
+        }
+        if (desktopPauseOverlayXRayMode != DesktopPauseOverlayXRayMode.Off) {
+            desktopPauseOverlayLastActiveXRayMode = desktopPauseOverlayXRayMode
+        }
         desktopPlaybackSpeedFineIncrementsEnabled =
             PlayerSettingsStorage.loadDesktopPlaybackSpeedFineIncrementsEnabled() ?: false
         // Before zones had a choice of input they were a wheel-only switch; an old "on" reads as Wheel.
@@ -1135,12 +1149,27 @@ object PlayerSettingsRepository {
         PlayerSettingsStorage.saveDesktopPauseOverlayEnabled(enabled)
     }
 
+    fun setDesktopPauseOverlayXRayMode(mode: DesktopPauseOverlayXRayMode) {
+        ensureLoaded()
+        if (desktopPauseOverlayXRayMode == mode) return
+        desktopPauseOverlayXRayMode = mode
+        if (mode != DesktopPauseOverlayXRayMode.Off) {
+            desktopPauseOverlayLastActiveXRayMode = mode
+        }
+        publish()
+        PlayerSettingsStorage.saveDesktopPauseOverlayXRayMode(mode.name)
+        PlayerSettingsStorage.saveDesktopPauseOverlayXRayEnabled(mode != DesktopPauseOverlayXRayMode.Off)
+    }
+
     fun setDesktopPauseOverlayXRayEnabled(enabled: Boolean) {
         ensureLoaded()
-        if (desktopPauseOverlayXRayEnabled == enabled) return
-        desktopPauseOverlayXRayEnabled = enabled
-        publish()
-        PlayerSettingsStorage.saveDesktopPauseOverlayXRayEnabled(enabled)
+        val target = if (enabled) {
+            desktopPauseOverlayLastActiveXRayMode.takeIf { it != DesktopPauseOverlayXRayMode.Off }
+                ?: DesktopPauseOverlayXRayMode.Local
+        } else {
+            DesktopPauseOverlayXRayMode.Off
+        }
+        setDesktopPauseOverlayXRayMode(target)
     }
 
     fun setDesktopPlaybackSpeedFineIncrementsEnabled(enabled: Boolean) {
@@ -1976,7 +2005,7 @@ object PlayerSettingsRepository {
             desktopAlwaysShowClockEnabled = desktopAlwaysShowClockEnabled,
             desktopPauseOverlaySourceEnabled = desktopPauseOverlaySourceEnabled,
             desktopPauseOverlayEnabled = desktopPauseOverlayEnabled,
-            desktopPauseOverlayXRayEnabled = desktopPauseOverlayXRayEnabled,
+            desktopPauseOverlayXRayMode = desktopPauseOverlayXRayMode,
             desktopPlaybackSpeedFineIncrementsEnabled = desktopPlaybackSpeedFineIncrementsEnabled,
             desktopPlayerZoneInput = desktopPlayerZoneInput,
             desktopPlayerZoneActions = desktopPlayerZoneActions,

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -109,6 +110,32 @@ struct LiveStatus
 
 std::mutex gStatusMutex;
 LiveStatus gLiveStatus;
+
+// On-demand pause-frame SDR capture handshake (requested from Kotlin/bridge worker thread,
+// fulfilled on mpv's VO render thread inside nuvio_dv_session_render_frame before HUD blend).
+std::mutex gCaptureMutex;
+std::condition_variable gCaptureCv;
+std::atomic<bool> gCapturePending{false};
+uint64_t gCaptureReqGen{0};
+uint64_t gCaptureCompletedGen{0};
+unsigned gCaptureMaxSide{1280};
+bool gCaptureResultOk{false};
+unsigned gCaptureW{0};
+unsigned gCaptureH{0};
+std::vector<std::uint8_t> gCaptureRgba;
+
+void CancelPendingFrameCapture()
+{
+  std::lock_guard<std::mutex> lock(gCaptureMutex);
+  if (gCapturePending.exchange(false) || gCaptureCompletedGen != gCaptureReqGen)
+  {
+    gCaptureResultOk = false;
+    gCaptureW = gCaptureH = 0;
+    gCaptureRgba.clear();
+    gCaptureCompletedGen = gCaptureReqGen;
+    gCaptureCv.notify_all();
+  }
+}
 
 std::string JsonEscape(const std::string& s)
 {
@@ -301,6 +328,7 @@ struct NuvioDvSession
   unsigned metadataId{0};
   DvCmv40Policy cmv40{};
   CDvSceneTracker scene;
+  bool carrierInitAttempted{false};
   bool carrierReady{false};
   bool enterFailedForStream{false};
   bool loggedCmv40{false};
@@ -310,6 +338,8 @@ struct NuvioDvSession
   std::chrono::steady_clock::time_point resumeClearSince{};
 
   std::optional<DvGuiTransform> lastGuiTransform;
+  std::optional<DvCaptureTransform> lastCaptureTransform;
+  DvRect lastPicture{};
   std::size_t lastPacketCount{0};
   UINT savedMaxFrameLatency{0};
   bool lowLatencyApplied{false};
@@ -390,6 +420,8 @@ struct NuvioDvSession
     lastWidth = 0;
     lastHeight = 0;
     lastWholeCanvas = false;
+    lastPicture = {};
+    lastCaptureTransform.reset();
   }
 
   bool EnsureCarrierTexture(unsigned w, unsigned h)
@@ -505,6 +537,37 @@ struct NuvioDvSession
     gLiveStatus.activeArea.clear();
     gLiveStatus.felUsed = false;
   }
+
+  bool EnsureCarrierInitialized()
+  {
+    if (!device)
+      return false;
+    if (carrierInitAttempted)
+      return carrierReady;
+    carrierInitAttempted = true;
+    HRESULT hr = S_OK;
+    std::string message;
+    carrierReady = carrier.Initialize(device.Get(), hr, message);
+    if (!carrierReady)
+    {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf),
+                    "Dolby Vision tunnel: D3D11 carrier init failed (0x%08lx): %s",
+                    static_cast<unsigned long>(hr), message.c_str());
+      CNvDvOutput::Log(NUVIO_DV_LOG_WARNING, buf);
+    }
+    else
+    {
+      if (carrier.ComposerAvailable())
+        CNvDvOutput::Log(NUVIO_DV_LOG_INFO,
+                         "Dolby Vision tunnel: D3D11 compute packing + FEL composer initialized.");
+      else
+        CNvDvOutput::Log(NUVIO_DV_LOG_WARNING,
+                         "Dolby Vision tunnel: packing initialized (FEL composer unavailable: " +
+                             carrier.ComposerStatus() + ").");
+    }
+    return carrierReady;
+  }
 };
 
 extern "C" {
@@ -618,6 +681,28 @@ NUVIO_DV_API void nuvio_dv_set_fixed_refresh_profile(int enable)
   CNvDvOutput::SetFixedRefreshProfile(enable != 0);
 }
 
+NUVIO_DV_API int nuvio_dv_prepare_before_vo(HWND hwnd)
+{
+  if (!gEnabled.load())
+    return 0;
+  return CNvDvOutput::PrepareBeforeVo(hwnd) ? 1 : 0;
+}
+
+NUVIO_DV_API void nuvio_dv_set_handoff_pending(int pending)
+{
+  CNvDvOutput::SetHandoffPending(pending != 0);
+}
+
+NUVIO_DV_API int nuvio_dv_is_handoff_pending(void)
+{
+  return CNvDvOutput::IsHandoffPending() ? 1 : 0;
+}
+
+NUVIO_DV_API void nuvio_dv_restore_pending_pre_enter(void)
+{
+  CNvDvOutput::RestorePendingPreEnterHdr();
+}
+
 NUVIO_DV_API void nuvio_dv_cleanup_leftover(HWND hwnd)
 {
   CNvDvOutput::RemoveLeftoverOutput(hwnd);
@@ -685,28 +770,6 @@ NUVIO_DV_API NuvioDvSession *nuvio_dv_session_create(ID3D11Device *device,
   s->swapchain = swapchain;
   s->hwnd = hwnd;
   s->output.SetWindow(hwnd);
-
-  HRESULT hr = S_OK;
-  std::string message;
-  s->carrierReady = s->carrier.Initialize(device, hr, message);
-  if (!s->carrierReady)
-  {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "Dolby Vision tunnel: D3D11 carrier init failed (0x%08lx): %s",
-                  static_cast<unsigned long>(hr), message.c_str());
-    CNvDvOutput::Log(NUVIO_DV_LOG_WARNING, buf);
-  }
-  else
-  {
-    if (s->carrier.ComposerAvailable())
-      CNvDvOutput::Log(NUVIO_DV_LOG_INFO,
-                       "Dolby Vision tunnel: D3D11 compute packing + FEL composer initialized.");
-    else
-      CNvDvOutput::Log(NUVIO_DV_LOG_WARNING,
-                       "Dolby Vision tunnel: packing initialized (FEL composer unavailable: " +
-                           s->carrier.ComposerStatus() + ").");
-  }
   return s;
 }
 
@@ -723,7 +786,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
                                                nuvio_dv_prepare_swapchain_fn prepare_cb,
                                                void *prepare_user_data)
 {
-  if (!s || !f || !s->carrierReady || !s->swapchain)
+  if (!s || !f || !s->swapchain)
     return NUVIO_DV_FALLBACK;
 
   // Reset per-stream latches when player_bridge replaces the live source (e.g. episode change
@@ -761,6 +824,12 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
       s->perf.Reset();
       s->ClearLiveStatus();
     }
+    if (CNvDvOutput::HasPendingPreEnterState())
+    {
+      CNvDvOutput::Log(NUVIO_DV_LOG_INFO,
+                       "Dolby Vision output: non-DV frame received after pre-VO prepare; restoring display state.");
+      CNvDvOutput::RestorePendingPreEnterHdr();
+    }
     if (gCandidate.exchange(false))
       NotifyCandidateStateChanged();
     s->enterFailedForStream = false;
@@ -795,6 +864,12 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     if (ClassifyMetadata(f->dovi_raw, f->dovi_raw_size, profile, compatId) != DvVerdict::ACCEPTED)
     {
       s->stats.Skip(DvSkip::UNSUPPORTED_PROFILE);
+      if (CNvDvOutput::HasPendingPreEnterState())
+      {
+        CNvDvOutput::Log(NUVIO_DV_LOG_INFO,
+                         "Dolby Vision output: unsupported DV profile after pre-VO prepare; restoring display state.");
+        CNvDvOutput::RestorePendingPreEnterHdr();
+      }
       return NUVIO_DV_FALLBACK;
     }
     s->candidateValidated = true;
@@ -930,6 +1005,14 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     if (s->enterFailedForStream)
       return NUVIO_DV_FALLBACK;
 
+    if (!s->EnsureCarrierInitialized())
+    {
+      s->enterFailedForStream = true;
+      if (gCandidate.exchange(false))
+        NotifyCandidateStateChanged();
+      return NUVIO_DV_FALLBACK;
+    }
+
     const OutputMode selected = s->output.SelectOutputMode(effectiveFps);
     if (selected.width == 0 || selected.height == 0)
     {
@@ -950,6 +1033,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
       s->cmv40.maxSourcePq = *peakPq;
 
     gEntering.store(true);
+    NotifyCandidateStateChanged();
     const bool entered = s->output.Enter(
         selected.width, selected.height, effectiveFps,
         [prepare_cb, prepare_user_data](unsigned w, unsigned h) -> bool
@@ -961,6 +1045,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
             prepare_cb(prepare_user_data, 0, 0, 0);
         });
     gEntering.store(false);
+    NotifyCandidateStateChanged();
     if (!entered)
     {
       s->enterFailedForStream = true;
@@ -1228,9 +1313,12 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
 
     s->stats.Packed();
     s->lastPacketCount = s->packets.size();
+    s->lastPicture = picture;
     s->lastGuiTransform.reset();
     if (metadata->colour.colorSpace == 2 || f->primaries_bt2020 != 0)
       s->lastGuiTransform = BuildGuiTransform(metadata->colour, kBt709ToBt2020);
+    s->lastCaptureTransform =
+        BuildCaptureTransform(metadata->colour, f->primaries_bt2020 != 0, kBt709ToBt2020);
 
     s->hasPackedCarrier = true;
     s->lastBlTex = f->bl_tex;
@@ -1239,6 +1327,39 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     s->lastWidth = f->width;
     s->lastHeight = f->height;
     s->lastWholeCanvas = wholeCanvasActive;
+  }
+
+  // Fulfill any on-demand pause-frame SDR capture from the clean packed carrier (zero HUD/subs).
+  if (gCapturePending.load(std::memory_order_acquire) && s->hasPackedCarrier &&
+      s->lastCaptureTransform.has_value())
+  {
+    uint64_t reqGen = 0;
+    unsigned maxSide = 1280;
+    {
+      std::lock_guard<std::mutex> lock(gCaptureMutex);
+      if (gCapturePending.exchange(false, std::memory_order_acq_rel))
+      {
+        reqGen = gCaptureReqGen;
+        maxSide = gCaptureMaxSide;
+      }
+    }
+    if (reqGen != 0)
+    {
+      std::vector<std::uint8_t> rgba;
+      unsigned outW = 0, outH = 0;
+      const bool ok = s->carrier.CaptureSdrRgba(s->carrierFrame.Get(), s->lastPicture,
+                                                *s->lastCaptureTransform, maxSide, rgba, outW, outH);
+      std::lock_guard<std::mutex> lock(gCaptureMutex);
+      if (reqGen == gCaptureReqGen)
+      {
+        gCaptureResultOk = ok;
+        gCaptureW = ok ? outW : 0;
+        gCaptureH = ok ? outH : 0;
+        gCaptureRgba = ok ? std::move(rgba) : std::vector<std::uint8_t>{};
+        gCaptureCompletedGen = reqGen;
+        gCaptureCv.notify_all();
+      }
+    }
   }
 
   // Copy packed carrier to swapchain backbuffer, then blend mpv subtitles/OSD and/or
@@ -1404,6 +1525,7 @@ NUVIO_DV_API void nuvio_dv_session_end_stream(NuvioDvSession *s,
   s->output.SetSuspended(false);
   s->RestoreFrameLatency();
   s->InvalidatePackedCarrier();
+  CancelPendingFrameCapture();
   s->perf.Reset();
   s->enterFailedForStream = false;
   s->candidateValidated = false;
@@ -1427,6 +1549,52 @@ NUVIO_DV_API void nuvio_dv_session_destroy(NuvioDvSession *s)
   s->carrierFrame.Reset();
   s->carrierScratch.Reset();
   delete s;
+}
+
+NUVIO_DV_API uint64_t nuvio_dv_begin_frame_capture(int max_side)
+{
+  if (!gActive.load())
+    return 0;
+  std::lock_guard<std::mutex> lock(gCaptureMutex);
+  const uint64_t token = ++gCaptureReqGen;
+  gCaptureMaxSide = static_cast<unsigned>(std::clamp(max_side, 32, 1920));
+  gCaptureResultOk = false;
+  gCaptureW = gCaptureH = 0;
+  gCaptureRgba.clear();
+  gCapturePending.store(true, std::memory_order_release);
+  return token;
+}
+
+NUVIO_DV_API int nuvio_dv_take_frame_capture(uint64_t token,
+                                             int timeout_ms,
+                                             uint8_t *out_rgba,
+                                             size_t buf_size,
+                                             int *out_w,
+                                             int *out_h)
+{
+  if (token == 0 || !out_w || !out_h)
+    return 0;
+  std::unique_lock<std::mutex> lock(gCaptureMutex);
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(std::clamp(timeout_ms, 10, 2000));
+  const bool ready = gCaptureCv.wait_until(lock, deadline, [token] {
+    return gCaptureCompletedGen == token || gCaptureReqGen != token || !gActive.load();
+  });
+  if (!ready || gCaptureCompletedGen != token || gCaptureReqGen != token || !gCaptureResultOk ||
+      gCaptureW == 0 || gCaptureH == 0 || gCaptureRgba.empty())
+  {
+    if (gCaptureReqGen == token)
+      gCapturePending.store(false, std::memory_order_release);
+    return 0;
+  }
+  *out_w = static_cast<int>(gCaptureW);
+  *out_h = static_cast<int>(gCaptureH);
+  if (!out_rgba || buf_size < gCaptureRgba.size())
+    return -1;
+  std::memcpy(out_rgba, gCaptureRgba.data(), gCaptureRgba.size());
+  gCaptureRgba.clear();
+  gCaptureRgba.shrink_to_fit();
+  return 1;
 }
 
 } // extern "C"

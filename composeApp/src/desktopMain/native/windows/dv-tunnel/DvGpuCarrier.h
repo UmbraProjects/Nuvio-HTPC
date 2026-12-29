@@ -48,6 +48,21 @@ std::optional<DvGuiTransform> BuildGuiTransform(const DvColourParams& colour,
                                                 const double (&m709)[3][3]);
 
 /*!
+ * \brief Row-major inverse matrices for decoding a DV carrier frame back to
+ *        linear BT.709 RGB (for pause-frame X-Ray capture).
+ */
+struct DvCaptureTransform
+{
+  float fromCodes[3][3] = {};
+  float fromSource[3][3] = {};
+  float offset[3] = {};
+};
+
+std::optional<DvCaptureTransform> BuildCaptureTransform(const DvColourParams& colour,
+                                                        bool primariesBt2020,
+                                                        const double (&m709)[3][3]);
+
+/*!
  * \brief A slice of a decoded 4:2:0 P010 texture array on the carrier's device.
  */
 struct DvPicture
@@ -204,6 +219,18 @@ public:
                     float peakNits,
                     const CursorOverlay& cursor = {});
 
+  /*!
+   * \brief Decodes and tone-maps the picture area of a packed DV carrier frame
+   *        to an sRGB RGBA_8888 CPU buffer downscaled to <= maxSide.
+   */
+  bool CaptureSdrRgba(ID3D11Texture2D* frame,
+                      const DvRect& picture,
+                      const DvCaptureTransform& transform,
+                      unsigned maxSide,
+                      std::vector<std::uint8_t>& outRgba,
+                      unsigned& outWidth,
+                      unsigned& outHeight);
+
 private:
   template<typename T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -255,6 +282,7 @@ private:
   ComPtr<ID3D11VertexShader> m_fullscreenVs;
   ComPtr<ID3D11PixelShader> m_copyPs;
   ComPtr<ID3D11PixelShader> m_guiPs;
+  ComPtr<ID3D11PixelShader> m_capturePs;
   ComPtr<ID3D11ComputeShader> m_elVerticalCs;
   ComPtr<ID3D11ComputeShader> m_composeLumaCs;
   ComPtr<ID3D11ComputeShader> m_composeChromaCs;
@@ -271,6 +299,7 @@ private:
   ComPtr<ID3D11Buffer> m_reshapeParams;
   ComPtr<ID3D11Buffer> m_packParams;
   ComPtr<ID3D11Buffer> m_guiParams;
+  ComPtr<ID3D11Buffer> m_captureParams;
 
   Texture m_src[3];
   Texture m_el[3];

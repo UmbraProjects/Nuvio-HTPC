@@ -52,6 +52,7 @@ New-Item -ItemType Directory -Force -Path $GenDir, $ObjDir, $FfmpegAvutilStage |
 Copy-Item -Path (Join-Path $FfmpegIncludeDir "libavutil\*.h") -Destination $FfmpegAvutilStage -Force
 
 $Shaders = @(
+    @{ Name = "dovi_capture_ps";     Profile = "ps_5_0"; Flags = "" },
     @{ Name = "dovi_compose_chroma"; Profile = "cs_5_0"; Flags = "/Gis" },
     @{ Name = "dovi_compose_luma";   Profile = "cs_5_0"; Flags = "" },
     @{ Name = "dovi_copy_ps";        Profile = "ps_5_0"; Flags = "" },

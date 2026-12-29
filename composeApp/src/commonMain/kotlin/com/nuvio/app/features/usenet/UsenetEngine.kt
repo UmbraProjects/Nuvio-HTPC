@@ -395,6 +395,11 @@ object UsenetEngine {
             }
             UsenetStats.opened(nzbUrl, grabbed = nzbCache?.get("lookup")?.jsonPrimitive?.contentOrNull != "hit", UsenetOpenOutcome.PLAYED)
             log.i { "Opened Usenet ${if (forDownload) "download " else ""}session for \"${stream.name}\"" }
+            val engineFilename = result["filename"]?.jsonPrimitive?.contentOrNull
+            val resolvedFilename = preferredUsenetPlaybackFilename(
+                engineFilename = engineFilename,
+                releaseFilename = stream.behaviorHints.filename,
+            )
             return stream.copy(
                 url = url,
                 externalUrl = null,
@@ -402,7 +407,7 @@ object UsenetEngine {
                 externalSubtitles = stream.externalSubtitles + subtitles,
                 behaviorHints = stream.behaviorHints.copy(
                     proxyHeaders = null,
-                    filename = result["filename"]?.jsonPrimitive?.contentOrNull ?: stream.behaviorHints.filename,
+                    filename = resolvedFilename,
                     videoSize = result["size"]?.jsonPrimitive?.long ?: stream.behaviorHints.videoSize,
                 ),
             )
@@ -730,4 +735,34 @@ enum class UsenetCheck {
     FAILS,
     /** The engine could not tell (not running, busy, a provider or network failure). */
     UNKNOWN,
+}
+
+private val obfuscatedStemPattern = Regex("^[A-Za-z0-9]{12,}$")
+private val nonObfuscatedTagPattern = Regex("(2160p|1080p|720p|480p|s\\d{1,2}e\\d{1,2})", RegexOption.IGNORE_CASE)
+
+/**
+ * Picks the filename to carry on a resolved Usenet stream. Season packs need the engine's chosen
+ * member filename (so the episode is identified), but obfuscated single-token hashes like
+ * `uO0oEHbWT6Vsr7Pw6Wku0.mkv` would erase the release name's DV/HDR/codec metadata if they
+ * overwrote [releaseFilename].
+ */
+internal fun preferredUsenetPlaybackFilename(
+    engineFilename: String?,
+    releaseFilename: String?,
+): String? {
+    val cleanEngine = engineFilename?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanRelease = releaseFilename?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanEngine == null) return cleanRelease
+    if (cleanRelease == null) return cleanEngine
+    return if (isLikelyObfuscatedMediaFilename(cleanEngine)) cleanRelease else cleanEngine
+}
+
+internal fun isLikelyObfuscatedMediaFilename(filename: String): Boolean {
+    val base = filename.substringAfterLast('/').substringAfterLast('\\')
+    val stem = base.substringBeforeLast('.', missingDelimiterValue = base)
+    if (!obfuscatedStemPattern.matches(stem)) return false
+    if (nonObfuscatedTagPattern.containsMatchIn(stem)) return false
+    val hasLetter = stem.any { it.isLetter() }
+    val hasDigit = stem.any { it.isDigit() }
+    return hasLetter && hasDigit
 }

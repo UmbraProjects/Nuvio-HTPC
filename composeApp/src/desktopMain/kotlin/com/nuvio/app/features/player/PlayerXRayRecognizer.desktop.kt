@@ -10,6 +10,7 @@ import com.nuvio.app.core.storage.DesktopStorage
 import com.nuvio.app.features.details.MetaPerson
 import com.nuvio.app.features.home.components.OnnxRuntimeNatives
 import com.nuvio.app.features.home.components.areaResample
+import com.nuvio.app.features.tmdb.TmdbMetadataService
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.HttpURLConnection
@@ -44,6 +45,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 
@@ -78,9 +80,14 @@ internal actual object PlayerXRayRecognizer {
     private var activeSessionKey: String = ""
     private val sessionSelfEnrolled = HashMap<String, MutableList<FloatArray>>()
 
-    private val embeddingMemory = object : LinkedHashMap<String, FloatArray?>(128, 0.75f, true) {
+    private val embeddingMemory = object : LinkedHashMap<String, FloatArray?>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray?>?) =
             size > MemoryEmbeddingEntries
+    }
+
+    private val personExtraPhotosMemory = object : LinkedHashMap<Int, List<String>>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<String>>?) =
+            size > 256
     }
 
     /** Loads ONNX Runtime, YuNet and SFace once (result cached). Useful for tests / self-checks. */
@@ -110,12 +117,13 @@ internal actual object PlayerXRayRecognizer {
         resetSession(sessionKey)
 
         val startedNs = System.nanoTime()
-        // 1) Detect & embed faces in the paused frame first (with adaptive low-light gamma lift
-        //    and tilted-head fallback). If there are no visible faces, skip portrait network work.
-        val frameFaces = withContext(inferenceDispatcher) {
-            extractPausedFrameEmbeddings(frame.rgba, frame.width, frame.height, maxFaces = MaxFrameFaces)
+        // 1) Detect & embed faces in the paused frame first (wide-shot tiled detection, 2-stage
+        //    crop landmark refinement, adaptive low-light dual exposure, and tilted-head fallback).
+        //    If there are no visible faces, skip portrait network work.
+        val frameFaceViews = withContext(inferenceDispatcher) {
+            extractPausedFrameFaceViews(frame.rgba, frame.width, frame.height, maxFaces = MaxFrameFaces)
         }
-        if (frameFaces.isEmpty()) {
+        if (frameFaceViews.isEmpty()) {
             xrayLog.d { "No faces detected in ${frame.width}x${frame.height} paused frame" }
             return emptyList()
         }
@@ -124,9 +132,9 @@ internal actual object PlayerXRayRecognizer {
         val castGallery = buildCastGallery(sessionKey, cast)
         if (castGallery.isEmpty()) return emptyList()
 
-        // 3) Closed-set 1-to-1 matching between detected faces and cast gallery.
-        val matches = matchFaceEmbeddingsToCast(
-            faceEmbeddings = frameFaces.map { it.second },
+        // 3) Closed-set 1-to-1 multi-view matching between detected faces and cast gallery.
+        val matches = matchFaceViewsToCast(
+            faceEmbeddingSets = frameFaceViews.map { it.second },
             castGallery = castGallery,
         )
 
@@ -134,31 +142,40 @@ internal actual object PlayerXRayRecognizer {
         //    appearance (lighting, costume, beard, angle) for later pauses in the same session.
         if (matches.isNotEmpty()) {
             val bestByCast = matches.associateBy { it.key }
-            for ((_, embedding) in frameFaces) {
+            for ((_, views) in frameFaceViews) {
                 var topKey: String? = null
+                var topEmb: FloatArray? = null
                 var topScore = Float.NEGATIVE_INFINITY
                 var secondScore = Float.NEGATIVE_INFINITY
                 for ((key, refs) in castGallery) {
                     var best = Float.NEGATIVE_INFINITY
-                    for (ref in refs) {
-                        val s = cosineSimilarityUnit(embedding, ref)
-                        if (s > best) best = s
+                    var bestVec: FloatArray? = null
+                    for (vec in views) {
+                        for (ref in refs) {
+                            val s = cosineSimilarityUnit(vec, ref)
+                            if (s > best) {
+                                best = s
+                                bestVec = vec
+                            }
+                        }
                     }
                     if (best > topScore) {
                         secondScore = topScore
                         topScore = best
                         topKey = key
+                        topEmb = bestVec
                     } else if (best > secondScore) {
                         secondScore = best
                     }
                 }
                 if (
                     topKey != null &&
+                    topEmb != null &&
                     topKey in bestByCast &&
                     topScore >= SelfEnrollMinScore &&
                     (secondScore == Float.NEGATIVE_INFINITY || topScore - secondScore >= SelfEnrollMinMargin)
                 ) {
-                    enrollInSession(sessionKey, topKey, embedding)
+                    enrollInSession(sessionKey, topKey, topEmb)
                 }
             }
         }
@@ -166,46 +183,84 @@ internal actual object PlayerXRayRecognizer {
         val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
         xrayLog.d {
             val nameByKey = cast.associate { xrayCastKey(it) to it.name }
-            val topSummary = frameFaces
-                .map { (_, emb) ->
+            val topSummary = frameFaceViews
+                .map { (_, views) ->
                     castGallery.entries
-                        .map { (k, refs) -> (nameByKey[k] ?: k) to refs.maxOf { cosineSimilarityUnit(emb, it) } }
+                        .map { (k, refs) ->
+                            val best = views.maxOf { v -> refs.maxOf { cosineSimilarityUnit(v, it) } }
+                            (nameByKey[k] ?: k) to best
+                        }
                         .sortedByDescending { it.second }
                         .take(2)
                 }
                 .sortedByDescending { it.firstOrNull()?.second ?: Float.NEGATIVE_INFINITY }
-                .take(6)
+                .take(8)
                 .joinToString("; ") { top ->
                     top.joinToString(", ") { (n, s) -> "$n:${"%.2f".format(java.util.Locale.ROOT, s)}" }
                 }
-            "X-Ray scan: ${frameFaces.size} face(s) in ${frame.width}x${frame.height}, " +
+            "X-Ray scan: ${frameFaceViews.size} face(s) in ${frame.width}x${frame.height}, " +
                 "${castGallery.size} cast in gallery -> ${matches.size} match(es) in ${elapsedMs}ms [$topSummary]"
         }
         return matches
     }
 
+    actual fun encodeFrameToJpeg(
+        frame: CapturedVideoFrame,
+        quality: Int,
+    ): ByteArray? {
+        if (frame.width <= 0 || frame.height <= 0) return null
+        val rowBytes = frame.width * 4
+        if (frame.rgba.size < rowBytes * frame.height) return null
+        return runCatching {
+            val info = ImageInfo(frame.width, frame.height, ColorType.RGBA_8888, ColorAlphaType.OPAQUE)
+            val image = Image.makeRaster(info, frame.rgba, rowBytes)
+            try {
+                val data = image.encodeToData(EncodedImageFormat.JPEG, quality.coerceIn(40, 95))
+                    ?: return@runCatching null
+                try {
+                    data.bytes
+                } finally {
+                    runCatching { data.close() }
+                }
+            } finally {
+                runCatching { image.close() }
+            }
+        }.getOrNull()
+    }
+
     /**
-     * Paused movie-frame face extractor: handles dim/low-key cinema lighting (adaptive gamma lift)
-     * and tilted/lying-down heads (rotated-frame retry & upright re-alignment).
+     * Paused movie-frame face extractor: handles wide multi-person shots (horizontal tiling +
+     * 2-stage crop landmark refinement), dim/shadowed lighting (adaptive gamma lift + dual-exposure
+     * embeddings), and tilted/lying-down heads (rotated-frame retry & upright re-alignment).
      */
     internal fun extractPausedFrameEmbeddings(
         rgba: ByteArray,
         width: Int,
         height: Int,
         maxFaces: Int = MaxFrameFaces,
-    ): List<Pair<DetectedFace, FloatArray>> {
+    ): List<Pair<DetectedFace, FloatArray>> =
+        extractPausedFrameFaceViews(rgba, width, height, maxFaces)
+            .mapNotNull { (face, views) -> views.firstOrNull()?.let { face to it } }
+
+    internal fun extractPausedFrameFaceViews(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        maxFaces: Int = MaxFrameFaces,
+    ): List<Pair<DetectedFace, List<FloatArray>>> {
         val frameLuma = meanLuma(rgba, width, height)
         val isDarkFrame = frameLuma < DarkFrameLumaThreshold
         var liftedCache: ByteArray? = null
         fun lifted(): ByteArray = liftedCache ?: liftGammaRgba(rgba, DarkFrameGamma).also { liftedCache = it }
 
-        // Pass 1: upright raw frame, plus gamma-lifted pass when dark or when raw finds nothing.
-        val rawFaces = XRayModels.detectFaces(rgba, width, height, maxFaces, PausedFrameScoreThreshold)
+        // Pass 1: upright raw frame (with horizontal 2-tile pass on wide HD/1080p frames so small
+        // wide-shot faces get ~2x detector resolution), plus gamma-lifted pass when dark or empty.
+        val rawFaces = detectFacesWideAware(rgba, width, height, maxFaces, PausedFrameScoreThreshold)
         var sourceRgba = rgba
         var uprightFaces = rawFaces
         if (isDarkFrame || rawFaces.isEmpty()) {
             val liftedRgba = lifted()
-            val liftedFaces = XRayModels.detectFaces(liftedRgba, width, height, maxFaces, PausedFrameScoreThreshold)
+            val liftedFaces = detectFacesWideAware(liftedRgba, width, height, maxFaces, PausedFrameScoreThreshold)
             if (liftedFaces.size > rawFaces.size ||
                 (liftedFaces.isNotEmpty() && isDarkFrame &&
                     (rawFaces.isEmpty() || liftedFaces.maxOf { it.score } >= rawFaces.maxOf { it.score } - 0.05f))
@@ -221,7 +276,7 @@ internal actual object PlayerXRayRecognizer {
         if (uprightFaces.isNotEmpty()) {
             val primary = uprightFaces.maxByOrNull { it.width * it.height * it.score }!!
             val rollDeg = faceRollDegrees(primary.landmarks)
-            if (primary.score < ConfidentUprightFaceScore || abs(rollDeg) > TiltedFaceRealignDeg) {
+            if (uprightFaces.size <= 3 && (primary.score < ConfidentUprightFaceScore || abs(rollDeg) > TiltedFaceRealignDeg)) {
                 val angles = buildList {
                     if (abs(rollDeg) > TiltedFaceRealignDeg) add((-rollDeg).coerceIn(-45.0, 45.0))
                     TiltedFallbackAnglesDeg.forEach { angle ->
@@ -242,20 +297,30 @@ internal actual object PlayerXRayRecognizer {
                     }
                 }
                 if (bestRotRgba != null && bestRotFaces.isNotEmpty()) {
-                    val rotEmbs = XRayModels.embedDetectedFaces(bestRotRgba, width, height, bestRotFaces)
-                    if (rotEmbs.isNotEmpty()) return rotEmbs
+                    val refinedRot = bestRotFaces.map { refineFaceLandmarks(bestRotRgba, width, height, it) }
+                    val rotEmbs = XRayModels.embedDetectedFaces(bestRotRgba, width, height, refinedRot)
+                    if (rotEmbs.isNotEmpty()) return rotEmbs.map { (f, e) -> f to listOf(e) }
                 }
             }
-            // For faces in shadow on an otherwise well-lit frame, embed from the gamma-lifted copy.
-            val results = ArrayList<Pair<DetectedFace, FloatArray>>(uprightFaces.size)
-            for (face in uprightFaces) {
-                val faceSource = if (sourceRgba === rgba && boxMeanLuma(rgba, width, height, face) < DarkFaceLumaThreshold) {
-                    lifted()
-                } else {
-                    sourceRgba
+
+            // Refine 5-point landmarks on small/medium faces from full-res crops before alignment,
+            // and embed shadowed faces with both raw and gamma-lifted exposures.
+            val results = ArrayList<Pair<DetectedFace, List<FloatArray>>>(uprightFaces.size)
+            for (rawFace in uprightFaces) {
+                val face = refineFaceLandmarks(sourceRgba, width, height, rawFace)
+                val views = ArrayList<FloatArray>(2)
+                val primaryEmb = XRayModels.embedDetectedFaces(sourceRgba, width, height, listOf(face))
+                    .firstOrNull()?.second
+                if (primaryEmb != null) views += primaryEmb
+
+                if (sourceRgba === rgba && boxMeanLuma(rgba, width, height, face) < DarkFaceLumaThreshold) {
+                    val liftedSource = lifted()
+                    val liftedFace = refineFaceLandmarks(liftedSource, width, height, face)
+                    val liftedEmb = XRayModels.embedDetectedFaces(liftedSource, width, height, listOf(liftedFace))
+                        .firstOrNull()?.second
+                    if (liftedEmb != null) views += liftedEmb
                 }
-                val emb = XRayModels.embedDetectedFaces(faceSource, width, height, listOf(face)).firstOrNull()
-                if (emb != null) results += emb
+                if (views.isNotEmpty()) results += face to views
             }
             if (results.isNotEmpty()) return results
         }
@@ -266,8 +331,9 @@ internal actual object PlayerXRayRecognizer {
             val rotated = rotateRgbaBilinear(fallbackBase, width, height, deg)
             val rotFaces = XRayModels.detectFaces(rotated, width, height, maxFaces, PausedFrameScoreThreshold)
             if (rotFaces.isNotEmpty()) {
-                val embs = XRayModels.embedDetectedFaces(rotated, width, height, rotFaces)
-                if (embs.isNotEmpty()) return embs
+                val refined = rotFaces.map { refineFaceLandmarks(rotated, width, height, it) }
+                val embs = XRayModels.embedDetectedFaces(rotated, width, height, refined)
+                if (embs.isNotEmpty()) return embs.map { (f, e) -> f to listOf(e) }
             }
         }
         // If frame wasn't globally dark, try lifted + tilted once (e.g. dark tilted face on bright wall).
@@ -277,12 +343,81 @@ internal actual object PlayerXRayRecognizer {
                 val rotated = rotateRgbaBilinear(liftedRgba, width, height, deg)
                 val rotFaces = XRayModels.detectFaces(rotated, width, height, maxFaces, PausedFrameScoreThreshold)
                 if (rotFaces.isNotEmpty()) {
-                    val embs = XRayModels.embedDetectedFaces(rotated, width, height, rotFaces)
-                    if (embs.isNotEmpty()) return embs
+                    val refined = rotFaces.map { refineFaceLandmarks(rotated, width, height, it) }
+                    val embs = XRayModels.embedDetectedFaces(rotated, width, height, refined)
+                    if (embs.isNotEmpty()) return embs.map { (f, e) -> f to listOf(e) }
                 }
             }
         }
         return emptyList()
+    }
+
+    /**
+     * Runs YuNet on the full frame and, on wide HD+ frames (`width >= 1200`, aspect >= 1.5),
+     * adds two overlapping horizontal tiles (left 55% + right 55%) merged with NMS so small
+     * group-shot faces receive ~2x effective detector resolution.
+     */
+    private fun detectFacesWideAware(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        maxFaces: Int,
+        scoreThreshold: Float,
+    ): List<DetectedFace> {
+        val full = XRayModels.detectFaces(rgba, width, height, maxFaces, scoreThreshold)
+        if (width < WideTileMinWidth || height <= 0 || width.toFloat() / height < 1.5f) {
+            return full
+        }
+        val tileW = ((width * 0.55f).roundToInt()).coerceIn(64, width)
+        val merged = ArrayList<DetectedFace>(full.size + maxFaces)
+        merged.addAll(full)
+        val tileOffsets = intArrayOf(0, (width - tileW).coerceAtLeast(0))
+        for (offsetX in tileOffsets) {
+            val tileRgba = cropRgbaRegion(rgba, width, height, offsetX, 0, tileW, height) ?: continue
+            val tileFaces = XRayModels.detectFaces(tileRgba, tileW, height, maxFaces, scoreThreshold)
+            for (face in tileFaces) {
+                merged += offsetDetectedFace(face, offsetX.toFloat(), 0f)
+            }
+        }
+        return nmsFaces(merged, maxFaces)
+    }
+
+    /**
+     * Two-stage landmark refinement: crops a padded region around a small/medium face from the
+     * full-resolution frame and re-runs YuNet on that crop so 5-point landmarks are localized at
+     * ~3-6x higher pixel resolution before SFace similarity alignment.
+     */
+    private fun refineFaceLandmarks(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        face: DetectedFace,
+    ): DetectedFace {
+        val faceMaxDim = max(face.width, face.height)
+        if (faceMaxDim >= SmallFaceRefinePx || faceMaxDim <= 1f) return face
+
+        val pad = max(faceMaxDim * 1.15f, 48f)
+        val x0 = floor(face.x - pad).toInt().coerceIn(0, width - 1)
+        val y0 = floor(face.y - pad).toInt().coerceIn(0, height - 1)
+        val x1 = (floor(face.x + face.width + pad).toInt() + 1).coerceIn(x0 + 1, width)
+        val y1 = (floor(face.y + face.height + pad).toInt() + 1).coerceIn(y0 + 1, height)
+        val cropW = x1 - x0
+        val cropH = y1 - y0
+        if (cropW < 32 || cropH < 32 || (cropW >= width * 0.85f && cropH >= height * 0.85f)) return face
+
+        val cropRgba = cropRgbaRegion(rgba, width, height, x0, y0, cropW, cropH) ?: return face
+        val cropFaces = XRayModels.detectFaces(cropRgba, cropW, cropH, maxFaces = 3, scoreThreshold = 0.35f)
+        var best: DetectedFace? = null
+        var bestIou = 0.35f
+        for (candidate in cropFaces) {
+            val mapped = offsetDetectedFace(candidate, x0.toFloat(), y0.toFloat())
+            val iou = faceIou(face, mapped)
+            if (iou > bestIou) {
+                bestIou = iou
+                best = mapped
+            }
+        }
+        return best ?: face
     }
 
     /**
@@ -320,14 +455,28 @@ internal actual object PlayerXRayRecognizer {
         sessionKey: String,
         cast: List<MetaPerson>,
     ): Map<String, List<FloatArray>> {
-        // Collect candidate reference image URLs per cast member (actor photo + TVDB character portrait).
+        // Resolve up to 3 TMDB profile portraits for top billed cast members (memory -> disk -> TMDB)
+        // so actors with beards/profiles/expression shifts have multiple reference angles.
+        val extraPhotosByPersonId = resolveExtraTmdbPortraits(cast)
+
+        // Collect candidate reference image URLs per cast member (actor photo + extra TMDB portraits + TVDB character portrait).
         val urlsByCast = LinkedHashMap<String, List<String>>()
         for (person in cast) {
-            val urls = buildList(2) {
-                person.photo?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }?.let(::add)
-                person.characterImage?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
-                    ?.takeIf { it !in this }
-                    ?.let(::add)
+            val urls = buildList(MultiPortraitMaxPerActor + 2) {
+                val seenPaths = HashSet<String>()
+                fun addIfDistinct(raw: String?) {
+                    val clean = raw?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return
+                    val pathKey = portraitIdentityKey(clean)
+                    if (seenPaths.add(pathKey)) add(clean)
+                }
+                addIfDistinct(person.photo)
+                addIfDistinct(person.characterImage)
+                val personId = person.tmdbId
+                if (personId != null && personId > 0) {
+                    extraPhotosByPersonId[personId]?.forEach { url ->
+                        if (size < MultiPortraitMaxPerActor + 1) addIfDistinct(url)
+                    }
+                }
             }
             if (urls.isNotEmpty()) {
                 urlsByCast[xrayCastKey(person)] = urls
@@ -411,6 +560,65 @@ internal actual object PlayerXRayRecognizer {
         return gallery
     }
 
+    private suspend fun resolveExtraTmdbPortraits(cast: List<MetaPerson>): Map<Int, List<String>> {
+        val personIds = cast
+            .asSequence()
+            .mapNotNull { it.tmdbId?.takeIf { id -> id > 0 } }
+            .distinct()
+            .take(MultiPortraitCastLimit)
+            .toList()
+        if (personIds.isEmpty()) return emptyMap()
+
+        val resolved = HashMap<Int, List<String>>(personIds.size)
+        val uncached = ArrayList<Int>()
+        for (id in personIds) {
+            val hit = synchronized(personExtraPhotosMemory) {
+                if (personExtraPhotosMemory.containsKey(id)) true to personExtraPhotosMemory[id].orEmpty() else false to emptyList()
+            }
+            if (hit.first) {
+                resolved[id] = hit.second
+            } else {
+                uncached += id
+            }
+        }
+        val missing = ArrayList<Int>()
+        if (uncached.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                for (id in uncached) {
+                    val disk = XRayPersonPhotosDiskCache.read(id)
+                    if (disk != null) {
+                        resolved[id] = disk
+                        synchronized(personExtraPhotosMemory) { personExtraPhotosMemory[id] = disk }
+                    } else {
+                        missing += id
+                    }
+                }
+            }
+        }
+        if (missing.isNotEmpty()) {
+            val fetched = coroutineScope {
+                missing.map { id ->
+                    async(Dispatchers.IO) {
+                        portraitFetchSemaphore.withPermit {
+                            id to runCatching {
+                                TmdbMetadataService.fetchPersonProfileImages(id, limit = MultiPortraitMaxPerActor)
+                            }.getOrNull()
+                        }
+                    }
+                }.awaitAll()
+            }
+            withContext(Dispatchers.IO) {
+                for ((id, urls) in fetched) {
+                    if (urls == null) continue
+                    resolved[id] = urls
+                    synchronized(personExtraPhotosMemory) { personExtraPhotosMemory[id] = urls }
+                    XRayPersonPhotosDiskCache.write(id, urls)
+                }
+            }
+        }
+        return resolved
+    }
+
     internal fun embedPortraitBytes(encodedBytes: ByteArray): FloatArray? {
         val skiaImage = runCatching { Image.makeFromEncoded(encodedBytes) }.getOrNull() ?: return null
         val bitmap = Bitmap()
@@ -460,11 +668,13 @@ internal actual object PlayerXRayRecognizer {
     }.getOrNull()
 
     internal const val DefaultModelIdleMs = 20_000L
-    private const val MemoryEmbeddingEntries = 256
-    private const val MaxFrameFaces = 10
-    private const val MaxSelfEnrolledPerActor = 2
+    private const val MemoryEmbeddingEntries = 512
+    private const val MaxFrameFaces = 16
+    private const val MaxSelfEnrolledPerActor = 3
     private const val SelfEnrollMinScore = 0.52f
     private const val SelfEnrollMinMargin = 0.12f
+    private const val MultiPortraitCastLimit = 14
+    private const val MultiPortraitMaxPerActor = 3
     private const val PortraitFetchConcurrency = 4
     private const val PortraitConnectTimeoutMs = 5_000
     private const val PortraitReadTimeoutMs = 5_000
@@ -896,6 +1106,81 @@ private fun faceIou(a: DetectedFace, b: DetectedFace): Float {
     return if (union > 0f) overlap / union else 0f
 }
 
+private fun offsetDetectedFace(face: DetectedFace, dx: Float, dy: Float): DetectedFace {
+    val landmarks = FloatArray(face.landmarks.size) { idx ->
+        face.landmarks[idx] + if (idx % 2 == 0) dx else dy
+    }
+    return face.copy(x = face.x + dx, y = face.y + dy, landmarks = landmarks)
+}
+
+private fun nmsFaces(candidates: List<DetectedFace>, maxFaces: Int): List<DetectedFace> {
+    if (candidates.size <= 1) return candidates
+    val sorted = candidates.sortedByDescending { it.score }
+    val kept = ArrayList<DetectedFace>(min(sorted.size, maxFaces))
+    for (candidate in sorted) {
+        if (kept.all { faceIou(it, candidate) <= FaceNmsThreshold }) {
+            kept += candidate
+            if (kept.size >= maxFaces) break
+        }
+    }
+    return kept
+}
+
+internal fun cropRgbaRegion(
+    rgba: ByteArray,
+    width: Int,
+    height: Int,
+    x0: Int,
+    y0: Int,
+    cropW: Int,
+    cropH: Int,
+): ByteArray? {
+    if (cropW <= 0 || cropH <= 0 || x0 < 0 || y0 < 0 || x0 + cropW > width || y0 + cropH > height) {
+        return null
+    }
+    val out = ByteArray(cropW * cropH * 4)
+    val srcStride = width * 4
+    val dstStride = cropW * 4
+    for (row in 0 until cropH) {
+        System.arraycopy(rgba, (y0 + row) * srcStride + x0 * 4, out, row * dstStride, dstStride)
+    }
+    return out
+}
+
+/** Deduplicates TMDB portrait URLs that point to the same image file at different sizes (e.g. w185 vs w342). */
+internal fun portraitIdentityKey(url: String): String {
+    val clean = url.substringBefore('?').trim()
+    if (clean.contains("image.tmdb.org/t/p/")) {
+        val file = clean.substringAfterLast('/', "")
+        if (file.isNotEmpty()) return "tmdb-file:${file.lowercase()}"
+    }
+    return clean.lowercase()
+}
+
+private object XRayPersonPhotosDiskCache {
+    private val directory: Path by lazy {
+        DesktopStorage.rootDir.resolve("cache").resolve("xray-faces").also { Files.createDirectories(it) }
+    }
+
+    fun read(personId: Int): List<String>? = runCatching {
+        val file = directory.resolve("person_$personId.txt")
+        if (!file.exists()) return null
+        val text = Files.readString(file)
+        if (text == "-") return emptyList()
+        text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+    }.getOrNull()
+
+    fun write(personId: Int, urls: List<String>) {
+        runCatching {
+            val target = directory.resolve("person_$personId.txt")
+            val partial = directory.resolve("person_$personId.txt.part")
+            val payload = if (urls.isEmpty()) "-" else urls.joinToString("\n")
+            Files.writeString(partial, payload)
+            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }
+    }
+}
+
 /**
  * Tiny binary disk cache of portrait embeddings (`517 bytes` per cached portrait URL, including
  * negative hits when a portrait has no detectable face so we never re-fetch it).
@@ -1079,8 +1364,10 @@ private const val FaceNmsThreshold = 0.30f
 private const val MinFaceSizeInDetector = 12f
 private const val SFaceInputSize = 112
 private const val DarkFrameLumaThreshold = 90f
-private const val DarkFaceLumaThreshold = 82f
+private const val DarkFaceLumaThreshold = 115f
 private const val DarkFrameGamma = 0.55
+private const val WideTileMinWidth = 1200
+private const val SmallFaceRefinePx = 240f
 private const val ConfidentUprightFaceScore = 0.80f
 private const val TiltedFaceRealignDeg = 18.0
 private val TiltedFallbackAnglesDeg = doubleArrayOf(-35.0, 35.0)

@@ -2755,15 +2755,28 @@ private fun PlaybackSettingsSection(
                         onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlaySourceEnabled,
                     )
                     SettingsGroupDivider(isTablet = isTablet)
-                    SettingsSwitchRow(
-                        title = stringResource(Res.string.settings_playback_pause_overlay_xray),
-                        description = stringResource(
-                            Res.string.settings_playback_pause_overlay_xray_description,
-                        ),
-                        checked = autoPlayPlayerSettings.desktopPauseOverlayXRayEnabled,
-                        isTablet = isTablet,
-                        onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlayXRayEnabled,
-                    )
+                    if (com.nuvio.app.features.player.OnlineXRayService.isConfigured) {
+                        SettingsChoiceRow(
+                            title = stringResource(Res.string.settings_playback_pause_overlay_xray),
+                            description = stringResource(autoPlayPlayerSettings.desktopPauseOverlayXRayMode.descriptionRes),
+                            options = com.nuvio.app.features.player.DesktopPauseOverlayXRayMode.entries.map {
+                                SettingsChoiceOption(it, stringResource(it.labelRes))
+                            },
+                            selectedValue = autoPlayPlayerSettings.desktopPauseOverlayXRayMode,
+                            isTablet = isTablet,
+                            onSelected = PlayerSettingsRepository::setDesktopPauseOverlayXRayMode,
+                        )
+                    } else {
+                        SettingsSwitchRow(
+                            title = stringResource(Res.string.settings_playback_pause_overlay_xray),
+                            description = stringResource(
+                                Res.string.settings_playback_pause_overlay_xray_description,
+                            ),
+                            checked = autoPlayPlayerSettings.desktopPauseOverlayXRayEnabled,
+                            isTablet = isTablet,
+                            onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlayXRayEnabled,
+                        )
+                    }
                 }
             }
         }

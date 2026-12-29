@@ -41,6 +41,8 @@ internal expect object PlayerSettingsStorage {
     fun saveDesktopPauseOverlayEnabled(enabled: Boolean)
     fun loadDesktopPauseOverlayXRayEnabled(): Boolean?
     fun saveDesktopPauseOverlayXRayEnabled(enabled: Boolean)
+    fun loadDesktopPauseOverlayXRayMode(): String?
+    fun saveDesktopPauseOverlayXRayMode(mode: String)
     fun loadDesktopPlaybackSpeedFineIncrementsEnabled(): Boolean?
     fun saveDesktopPlaybackSpeedFineIncrementsEnabled(enabled: Boolean)
     /** The wheel-only switch zones began as; read to migrate it to [loadDesktopPlayerZoneInput]. */

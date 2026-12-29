@@ -79,6 +79,7 @@ object TmdbMetadataService {
         }
     private val primaryVideosCache = boundedConcurrentLruMap<String, List<TmdbVideoResult>>(120)
     private val seasonVideosCache = boundedConcurrentLruMap<String, List<TmdbVideoResult>>(240)
+    private val personProfileImagesCache = boundedConcurrentLruMap<Int, List<String>>(160)
     /**
      * Episode enrichment keyed **per season**, as `"<tmdbId>:<season>:<language>"`.
      *
@@ -275,6 +276,37 @@ object TmdbMetadataService {
             log.w(e) { "Failed to fetch person detail for $personId" }
             null
         }
+    }
+
+    /**
+     * Fetches up to [limit] portrait URLs (`w342`) for [personId] via `/person/{id}/images`,
+     * ranked by TMDB votes so X-Ray face recognition can match actors across multiple angles/ages.
+     */
+    suspend fun fetchPersonProfileImages(
+        personId: Int,
+        limit: Int = 3,
+    ): List<String> {
+        if (personId <= 0 || limit <= 0) return emptyList()
+        personProfileImagesCache[personId]?.let { cached ->
+            return cached.take(limit)
+        }
+        val response = fetch<TmdbPersonImagesResponse>(
+            endpoint = "person/$personId/images",
+        ) ?: return emptyList()
+        val urls = response.profiles
+            .asSequence()
+            .filter { !it.filePath.isNullOrBlank() }
+            .sortedWith(
+                compareByDescending<TmdbPersonImageItem> { (it.voteCount ?: 0) > 0 }
+                    .thenByDescending { it.voteAverage ?: 0.0 }
+                    .thenByDescending { it.voteCount ?: 0 },
+            )
+            .mapNotNull { buildImageUrl(it.filePath, "w342") }
+            .distinct()
+            .take(maxOf(limit, 5))
+            .toList()
+        personProfileImagesCache[personId] = urls
+        return urls.take(limit)
     }
 
     /** Highest-voted backdrop without printed text, or null to keep the credit's own backdrop. */
@@ -3563,6 +3595,19 @@ private data class TmdbDiscoverResponse(
     val results: List<TmdbDiscoverResult> = emptyList(),
     @SerialName("total_pages") val totalPages: Int? = null,
     @SerialName("total_results") val totalResults: Int? = null,
+)
+
+@Serializable
+private data class TmdbPersonImagesResponse(
+    val id: Int? = null,
+    val profiles: List<TmdbPersonImageItem> = emptyList(),
+)
+
+@Serializable
+private data class TmdbPersonImageItem(
+    @SerialName("file_path") val filePath: String? = null,
+    @SerialName("vote_average") val voteAverage: Double? = null,
+    @SerialName("vote_count") val voteCount: Int? = null,
 )
 
 @Serializable

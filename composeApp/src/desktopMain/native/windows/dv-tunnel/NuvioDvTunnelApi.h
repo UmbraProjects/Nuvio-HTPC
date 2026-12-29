@@ -114,6 +114,10 @@ NUVIO_DV_API void nuvio_dv_set_playback_speed(double speed);
 NUVIO_DV_API void nuvio_dv_set_prefer_60hz(int prefer_60hz);
 NUVIO_DV_API void nuvio_dv_notify_source_replaced(void);
 NUVIO_DV_API void nuvio_dv_set_fixed_refresh_profile(int enable);
+NUVIO_DV_API int nuvio_dv_prepare_before_vo(HWND hwnd);
+NUVIO_DV_API void nuvio_dv_set_handoff_pending(int pending);
+NUVIO_DV_API int nuvio_dv_is_handoff_pending(void);
+NUVIO_DV_API void nuvio_dv_restore_pending_pre_enter(void);
 NUVIO_DV_API void nuvio_dv_cleanup_leftover(HWND hwnd);
 
 /* Display capability & live diagnostics */
@@ -126,6 +130,21 @@ NUVIO_DV_API int nuvio_dv_consume_vo_reinit_request(void);
 NUVIO_DV_API uint32_t nuvio_dv_enter_generation(void);
 NUVIO_DV_API double nuvio_dv_active_fps(void);
 NUVIO_DV_API void nuvio_dv_get_status_json(char *buf, size_t buf_size);
+
+/*
+ * On-demand SDR RGBA_8888 frame capture from the active DV carrier texture (used by
+ * pause-frame X-Ray since vo_gpu_next screenshot-raw is bypassed during TV-led DV).
+ * begin returns a non-zero request token; caller wakes mpv VO (InvalidateRect), then
+ * calls take_frame_capture: returns 1 on copy, -1 if buf_size is too small (*out_w/*out_h
+ * set so caller can retry), or 0 on timeout/failure.
+ */
+NUVIO_DV_API uint64_t nuvio_dv_begin_frame_capture(int max_side);
+NUVIO_DV_API int nuvio_dv_take_frame_capture(uint64_t token,
+                                             int timeout_ms,
+                                             uint8_t *out_rgba,
+                                             size_t buf_size,
+                                             int *out_w,
+                                             int *out_h);
 
 /* Per-VO render session (called from libmpv-2.dll vo_gpu_next) */
 NUVIO_DV_API NuvioDvSession *nuvio_dv_session_create(ID3D11Device *device,

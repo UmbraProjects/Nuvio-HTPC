@@ -92,6 +92,8 @@ const durationLabel = document.getElementById("duration");
 const minimalTime = document.getElementById("minimalTime");
 const minimalTimeSeparator = document.getElementById("minimalTimeSeparator");
 const bufferingStatus = document.getElementById("bufferingStatus");
+const dvModeSwitchBanner = document.getElementById("dvModeSwitchBanner");
+const dvModeSwitchText = document.getElementById("dvModeSwitchText");
 const playbackError = document.getElementById("playbackError");
 const playbackErrorTitle = document.getElementById("playbackErrorTitle");
 const playbackErrorMessage = document.getElementById("playbackErrorMessage");
@@ -101,6 +103,8 @@ const pauseMetadataOverlay = document.getElementById("pauseMetadataOverlay");
 const pauseStatusPill = document.getElementById("pauseStatusPill");
 const pauseStatusTime = document.getElementById("pauseStatusTime");
 const pauseStatusDuration = document.getElementById("pauseStatusDuration");
+const pauseXRayButton = document.getElementById("pauseXRayButton");
+const pauseXRayButtonLabel = document.getElementById("pauseXRayButtonLabel");
 const pauseWatchingLabel = document.getElementById("pauseWatchingLabel");
 const pauseLogo = document.getElementById("pauseLogo");
 const pauseTitle = document.getElementById("pauseTitle");
@@ -418,6 +422,8 @@ let state = {
   pauseOverlayEnabled: true,
   pauseOverlayXRayEnabled: true,
   pauseOverlayXRayScanning: false,
+  pauseOverlayXRayManualOnly: false,
+  pauseOverlayXRayScanned: false,
   resizeModeLabel: "Fit",
   playbackSpeedLabel: "1x",
   playbackSpeedFineIncrementsEnabled: false,
@@ -1954,11 +1960,19 @@ const renderPauseCast = () => {
       const divider = document.createElement("li");
       divider.className = "pause-cast-divider";
       divider.setAttribute("aria-hidden", "true");
+      const line = document.createElement("span");
+      line.className = "pause-cast-divider-line";
+      const label = document.createElement("span");
+      label.className = "pause-cast-divider-label";
+      label.textContent = "Cast";
+      divider.append(line, label);
       nodes.push(divider);
       insertedDivider = true;
     }
     const row = document.createElement("li");
-    row.className = isInScene ? "pause-cast-member in-scene" : "pause-cast-member";
+    row.className = hasInScene
+      ? (isInScene ? "pause-cast-member in-scene" : "pause-cast-member off-scene")
+      : "pause-cast-member";
     const initials = () => {
       const badge = document.createElement("span");
       badge.className = "pause-cast-photo";
@@ -1977,12 +1991,6 @@ const renderPauseCast = () => {
       row.appendChild(photo);
     } else {
       row.appendChild(initials());
-    }
-    if (isInScene) {
-      const sceneBadge = document.createElement("span");
-      sceneBadge.className = "pause-cast-scene-badge";
-      sceneBadge.textContent = "In scene";
-      row.appendChild(sceneBadge);
     }
     const text = document.createElement("span");
     text.className = "pause-cast-text";
@@ -2081,6 +2089,23 @@ const renderPauseMetadataOverlay = showOpening => {
   pauseSourceProvider.textContent = sourceProviderText;
   pauseSourceProvider.hidden = !sourceProviderText;
   pauseSource.hidden = !(sourceTitleText || sourceProviderText);
+  if (pauseXRayButton) {
+    const showXRayAction = Boolean(
+      state.pauseOverlayXRayManualOnly &&
+      !state.isPlaying &&
+      !state.isLoading &&
+      Number(state.durationMs) > 0,
+    );
+    const scanning = Boolean(state.pauseOverlayXRayScanning);
+    const scanned = Boolean(state.pauseOverlayXRayScanned) && !scanning;
+    pauseXRayButton.hidden = !showXRayAction;
+    pauseXRayButton.disabled = scanning;
+    pauseXRayButton.classList.toggle("scanning", scanning);
+    pauseXRayButton.classList.toggle("scanned", scanned);
+    if (pauseXRayButtonLabel) {
+      pauseXRayButtonLabel.textContent = scanning ? "Scanning…" : "Identify Cast (X)";
+    }
+  }
   pauseMetadataOverlay.classList.toggle("visible", showOverlay);
   pauseMetadataOverlay.setAttribute("aria-hidden", showOverlay ? "false" : "true");
   // The clock is part of the chrome that hides when the pause overlay appears; flag the overlay so
@@ -2094,6 +2119,46 @@ const suppressPauseMetadataForPlaybackInteraction = () => {
   pauseMetadataOverlay.setAttribute("aria-hidden", "true");
   root.classList.remove("pause-overlay-visible");
 };
+
+// Explicit Online X-Ray trigger (button, X key, or Diagnostics menu): opens the pause overlay
+// right away instead of making the viewer wait out the 4-second pause-card delay.
+window.nuvioTriggerPauseOverlayXRay = () => {
+  const durationMs = Math.max(0, Number(state.durationMs) || 0);
+  if (
+    !state.pauseOverlayXRayManualOnly ||
+    state.pauseOverlayEnabled === false ||
+    state.isPlaying ||
+    state.isLoading ||
+    state.isLocked ||
+    durationMs <= 0
+  ) {
+    return false;
+  }
+  if (contextMenuOpen) closeContextMenu();
+  window.clearTimeout(pauseMetadataTimer);
+  pauseMetadataTimer = 0;
+  pauseMetadataReady = true;
+  pauseMetadataEligibilityKey = `${Math.round(durationMs)}:${state.title || ""}:${state.pauseOverlayEpisodeInfo || ""}`;
+  state = { ...state, controlsVisible: false };
+  renderChrome();
+  send("hideChrome", 0);
+  send("scanPauseOverlayXRay", 0);
+  return true;
+};
+
+if (pauseXRayButton) {
+  pauseXRayButton.addEventListener("pointerdown", event => event.stopPropagation());
+  pauseXRayButton.addEventListener("dblclick", event => {
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  pauseXRayButton.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    pauseXRayButton.blur();
+    window.nuvioTriggerPauseOverlayXRay();
+  });
+}
 
 const normalizedOpeningProgress = () => {
   const progress = Number(state.openingProgress);
@@ -4164,6 +4229,9 @@ const DIAGNOSTICS_ROWS = [
     state = { ...state, pauseOverlayXRayEnabled: next };
     send("togglePauseOverlayXRay", next ? 1 : 0);
   }, null, "pauseOverlayXRayEnabled", true],
+  ["Identify Cast (X-Ray)", null, () => {
+    window.nuvioTriggerPauseOverlayXRay();
+  }, "xrayManualAction", null, true],
 ];
 const buildQuickActionsSection = parent => {
   const group = document.createElement("div");
@@ -4184,10 +4252,11 @@ const buildQuickActionsSection = parent => {
   const submenu = document.createElement("div");
   submenu.className = "context-menu-submenu";
   submenu.setAttribute("role", "menu");
-  DIAGNOSTICS_ROWS.forEach(([name, textKey, run, , toggleKey, youTubeHidden]) => {
+  DIAGNOSTICS_ROWS.forEach(([name, textKey, run, actionFlag, toggleKey, youTubeHidden]) => {
     const rowGroup = document.createElement("div");
     rowGroup.className = "context-menu-group";
     if (youTubeHidden) rowGroup.dataset.youtubeHidden = "true";
+    if (actionFlag) rowGroup.dataset.diagnosticsAction = actionFlag;
     const row = document.createElement("button");
     row.type = "button";
     row.className = "context-menu-item";
@@ -4206,6 +4275,11 @@ const buildQuickActionsSection = parent => {
     row.addEventListener("click", event => {
       event.preventDefault();
       event.stopPropagation();
+      if (actionFlag === "xrayManualAction") {
+        run();
+        row.blur();
+        return;
+      }
       // Like the tiles: the menu stays open, so a feature can be stepped through.
       if (toggleKey === "closeMenuOnSelect") {
         run();
@@ -4246,6 +4320,15 @@ const refreshQuickTiles = () => {
   contextMenu.querySelectorAll(".context-menu-quick-tile").forEach(tile => {
     const toggleKey = tile.dataset.quickToggle;
     if (toggleKey) tile.classList.toggle("is-on", Boolean(contextMenuValue(toggleKey)));
+  });
+  contextMenu.querySelectorAll(".context-menu-quick-section .context-menu-group[data-diagnostics-action='xrayManualAction']").forEach(group => {
+    group.hidden = !(
+      state.pauseOverlayXRayManualOnly &&
+      state.pauseOverlayEnabled !== false &&
+      !state.isPlaying &&
+      !state.isLoading &&
+      Number(state.durationMs) > 0
+    );
   });
   contextMenu.querySelectorAll(".context-menu-quick-section .context-menu-item[data-quick-toggle]").forEach(row => {
     const enabled = Boolean(contextMenuValue(row.dataset.quickToggle));
@@ -4572,7 +4655,8 @@ const openContextMenu = event => {
     return;
   }
   const x = Math.min(event.clientX, Math.max(margin, window.innerWidth - contextMenu.offsetWidth - margin));
-  const y = Math.min(event.clientY, Math.max(margin, window.innerHeight - contextMenu.offsetHeight - margin));
+  const rawY = event.anchorAbove ? (event.clientY - contextMenu.offsetHeight) : event.clientY;
+  const y = Math.min(rawY, Math.max(margin, window.innerHeight - contextMenu.offsetHeight - margin));
   contextMenu.style.left = `${Math.max(margin, x)}px`;
   contextMenu.style.top = `${Math.max(margin, y)}px`;
 };
@@ -6355,6 +6439,23 @@ const setIptvLoading = (active, channelLabel) => {
   if (bar) bar.style.width = "100%";
 };
 
+let dvModeSwitchActive = false;
+let dvModeSwitchMessage = "";
+
+const dvModeSwitchDisplayText = () =>
+  String(dvModeSwitchMessage || "").trim() || "Adjusting TV mode, please wait\u2026";
+
+const renderDvModeSwitchBanner = suppress => {
+  if (!dvModeSwitchBanner) return false;
+  const visible = Boolean(dvModeSwitchActive && !suppress);
+  if (dvModeSwitchText && visible) {
+    dvModeSwitchText.textContent = dvModeSwitchDisplayText();
+  }
+  dvModeSwitchBanner.classList.toggle("visible", visible);
+  dvModeSwitchBanner.setAttribute("aria-hidden", visible ? "false" : "true");
+  return visible;
+};
+
 const renderOpeningOverlay = suppress => {
   const progress = normalizedOpeningProgress();
   const artworkUrl = setImageSource(openingArtwork, state.openingArtwork);
@@ -6369,7 +6470,9 @@ const renderOpeningOverlay = suppress => {
   const iptvOpening = Boolean(state.iptv && iptvOpeningJumpPending());
   const showOpening = Boolean(!suppress && ((wantsOpening && state.isLoading) || iptvOpening));
   const titleText = String(state.openingTitle || state.title || "").trim();
-  const messageText = String(state.openingMessage || "").trim();
+  const messageText = dvModeSwitchActive
+    ? dvModeSwitchDisplayText()
+    : String(state.openingMessage || "").trim();
   const showHorizontalProgress = hasProgress && !logoUrl;
 
   root.classList.toggle("opening-active", showOpening);
@@ -7241,7 +7344,8 @@ const renderChrome = () => {
   syncHudSubtitleClearance(isChromeHidden);
   root.classList.toggle("source-visible", Boolean(!showError && !isPlaying && !state.isLoading && (state.streamTitle || state.providerName)));
   const showOpening = renderOpeningOverlay(showError);
-  renderPauseMetadataOverlay(showOpening || showError);
+  const showDvModeSwitch = renderDvModeSwitchBanner(showOpening || showError);
+  renderPauseMetadataOverlay(showOpening || showError || showDvModeSwitch);
   syncParentalGuide(showOpening || showError);
 
   title.textContent = state.title || "";
@@ -7267,7 +7371,7 @@ const renderChrome = () => {
   // a 500 ms-old snapshot that re-raised the spinner after a short seek had already finished.
   const spinnerLoading = nativeIsLoading === null ? state.isLoading : nativeIsLoading;
   const showBuffering = debouncedBuffering(
-    Boolean(!showError && spinnerLoading && !state.isLocked && !modalHidesBuffering && !showOpening),
+    Boolean(!showError && spinnerLoading && !state.isLocked && !modalHidesBuffering && !showOpening && !showDvModeSwitch),
   );
   bufferingStatus.classList.toggle("visible", showBuffering);
   bufferingStatus.setAttribute("aria-hidden", showBuffering ? "false" : "true");
@@ -8403,6 +8507,7 @@ const actionOverflowDismissCommands = new Set([
   "sources",
   "episodes",
   "submitIntro",
+  "videoSettings",
   "pictureInPicture",
 ]);
 let actionOverflowSyncHandle = 0;
@@ -8634,6 +8739,15 @@ const revealChromeForPlaybackInteraction = () => {
   send("revealChrome", 0);
 };
 window.nuvioRevealHudForDv = revealChromeForPlaybackInteraction;
+window.nuvioSetDvModeSwitching = (active, message) => {
+  const nextActive = Boolean(active);
+  const nextMessage = typeof message === "string" ? message : "";
+  if (nextActive === dvModeSwitchActive && nextMessage === dvModeSwitchMessage) return;
+  dvModeSwitchActive = nextActive;
+  dvModeSwitchMessage = nextMessage;
+  renderChrome();
+  syncHudSurfaceVisible();
+};
 
 // Report whether ANY WebView2 HUD surface (chrome, modals, pills, toasts, cards) is visually
 // rendered over the video so Windows TV-led Dolby Vision skips WGC copies during idle playback
@@ -8662,11 +8776,13 @@ function syncHudSurfaceVisible(chromeState) {
   const parentalGuideShown = Boolean(parentalGuide && parentalGuide.getAttribute("aria-hidden") === "false");
   const scoreCardShown = Boolean(scoreCardEl);
   const choiceCardShown = Boolean(choiceCardEl);
+  const dvModeSwitchShown = Boolean(dvModeSwitchBanner && dvModeSwitchBanner.classList.contains("visible"));
   const hudSurfaceVisible = Boolean(
     !lastHudChromeState.isChromeHidden ||
     lastHudChromeState.showError ||
     lastHudChromeState.showOpening ||
     lastHudChromeState.showBuffering ||
+    dvModeSwitchShown ||
     pauseOverlayShown ||
     state.postShowInput ||
     skipPromptShown ||
@@ -8802,10 +8918,12 @@ document.querySelectorAll("[data-command]").forEach(button => {
         return;
       }
       const rect = button.getBoundingClientRect();
+      const nearBottom = rect.top > window.innerHeight * 0.5;
       openContextMenu({
         button: 2,
         clientX: rect.left,
-        clientY: rect.bottom + 8,
+        clientY: nearBottom ? rect.top - 8 : rect.bottom + 8,
+        anchorAbove: nearBottom,
         preventDefault() {},
         stopPropagation() {},
       });
@@ -10576,6 +10694,16 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (!command) {
+    if (
+      event.code === "KeyX" &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.repeat &&
+      window.nuvioTriggerPauseOverlayXRay()
+    ) {
+      event.preventDefault();
+    }
     return;
   }
   if (command === "iptvChannelUp" || command === "iptvChannelDown") {

@@ -123,19 +123,44 @@ internal fun matchFaceEmbeddingsToCast(
     faceEmbeddings: List<FloatArray>,
     castGallery: Map<String, List<FloatArray>>,
     minThreshold: Float = 0.38f,
-    confidentThreshold: Float = 0.46f,
-    borderlineMargin: Float = 0.08f,
-    intimateMinThreshold: Float = 0.35f,
-    intimateMargin: Float = 0.09f,
+    confidentThreshold: Float = 0.45f,
+    borderlineMargin: Float = 0.065f,
+    intimateMinThreshold: Float = 0.34f,
+    intimateMargin: Float = 0.075f,
+): List<XRayCastMatch> = matchFaceViewsToCast(
+    faceEmbeddingSets = faceEmbeddings.map(::listOf),
+    castGallery = castGallery,
+    minThreshold = minThreshold,
+    confidentThreshold = confidentThreshold,
+    borderlineMargin = borderlineMargin,
+    intimateMinThreshold = intimateMinThreshold,
+    intimateMargin = intimateMargin,
+)
+
+/**
+ * Multi-view closed-set bipartite matcher where each detected face may carry multiple normalized
+ * embeddings (e.g. raw + shadow-lifted exposures), taking the strongest cosine similarity across
+ * views and actor reference portraits.
+ */
+internal fun matchFaceViewsToCast(
+    faceEmbeddingSets: List<List<FloatArray>>,
+    castGallery: Map<String, List<FloatArray>>,
+    minThreshold: Float = 0.38f,
+    confidentThreshold: Float = 0.45f,
+    borderlineMargin: Float = 0.065f,
+    intimateMinThreshold: Float = 0.34f,
+    intimateMargin: Float = 0.075f,
 ): List<XRayCastMatch> {
-    if (faceEmbeddings.isEmpty() || castGallery.isEmpty()) return emptyList()
+    if (faceEmbeddingSets.isEmpty() || castGallery.isEmpty()) return emptyList()
 
     data class PairScore(val faceIndex: Int, val castKey: String, val score: Float)
 
-    val isIntimateShot = faceEmbeddings.size <= 2
+    val isIntimateShot = faceEmbeddingSets.size <= 2
     val effectiveFloor = if (isIntimateShot) minOf(minThreshold, intimateMinThreshold) else minThreshold
+    val marginEps = 1e-4f
     val candidates = ArrayList<PairScore>()
-    for ((faceIndex, faceVec) in faceEmbeddings.withIndex()) {
+    for ((faceIndex, faceViews) in faceEmbeddingSets.withIndex()) {
+        if (faceViews.isEmpty()) continue
         var bestKey: String? = null
         var bestScore = Float.NEGATIVE_INFINITY
         var secondBestScore = Float.NEGATIVE_INFINITY
@@ -143,9 +168,11 @@ internal fun matchFaceEmbeddingsToCast(
 
         for ((castKey, refs) in castGallery) {
             var maxSim = Float.NEGATIVE_INFINITY
-            for (refVec in refs) {
-                val sim = cosineSimilarityUnit(faceVec, refVec)
-                if (sim > maxSim) maxSim = sim
+            for (faceVec in faceViews) {
+                for (refVec in refs) {
+                    val sim = cosineSimilarityUnit(faceVec, refVec)
+                    if (sim > maxSim) maxSim = sim
+                }
             }
             if (maxSim >= effectiveFloor) {
                 perFace += PairScore(faceIndex, castKey, maxSim)
@@ -163,8 +190,8 @@ internal fun matchFaceEmbeddingsToCast(
         val margin = if (secondBestScore == Float.NEGATIVE_INFINITY) Float.POSITIVE_INFINITY else bestScore - secondBestScore
         val accepted = when {
             bestScore >= confidentThreshold -> true
-            bestScore >= minThreshold -> margin >= borderlineMargin
-            isIntimateShot && bestScore >= intimateMinThreshold -> margin >= intimateMargin
+            bestScore >= minThreshold -> margin + marginEps >= borderlineMargin
+            isIntimateShot && bestScore >= intimateMinThreshold -> margin + marginEps >= intimateMargin
             else -> false
         }
         if (!accepted) continue
@@ -218,4 +245,10 @@ internal expect object PlayerXRayRecognizer {
         frame: CapturedVideoFrame,
         cast: List<MetaPerson>,
     ): List<XRayCastMatch>
+
+    /** Encodes a captured RGBA video frame to JPEG bytes for online X-Ray recognition. */
+    fun encodeFrameToJpeg(
+        frame: CapturedVideoFrame,
+        quality: Int = 85,
+    ): ByteArray?
 }

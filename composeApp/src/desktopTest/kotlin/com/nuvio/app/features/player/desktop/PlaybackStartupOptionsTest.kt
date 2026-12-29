@@ -148,4 +148,67 @@ class PlaybackStartupOptionsTest {
         assertTrue(mpvOptionsAllowSourceReplacement(fresh, resumed))
         assertFalse(mpvOptionsAllowSourceReplacement(resumed, differentInstance))
     }
+
+    @Test
+    fun mpvOptionsAllowSourceReplacementIgnoresPerStreamDvHint() {
+        val dv = listOf("ytdl=no", "@nuvio-dv-tunnel=1", "@nuvio-dv-hint=1")
+        val nonDv = listOf("ytdl=no", "@nuvio-dv-tunnel=1")
+
+        assertTrue(mpvOptionsAllowSourceReplacement(dv, nonDv))
+        assertTrue(mpvOptionsAllowSourceReplacement(nonDv, dv))
+    }
+
+    @Test
+    fun streamMetadataSuggestsDolbyVisionMatchesUnambiguousTokensOnly() {
+        assertTrue(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "Midsommar 2019 2160p UHD BluRay DV HDR10+",
+                streamFilename = null,
+            ),
+        )
+        assertTrue(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = null,
+                streamFilename = "10.Cloverfield.Lane.2016.2160p.DoVi.REMUX.mkv",
+            ),
+        )
+        assertTrue(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "Dolby Vision Profile 7 FEL",
+                streamFilename = "uO0oEHbWT6Vsr7Pw6Wku0.mkv",
+            ),
+        )
+        assertFalse(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "Movie.2024.DVDRip.DivX.1080p",
+                streamFilename = "Adventure.2024.HDR10.mkv",
+            ),
+        )
+        assertTrue(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "\uD83D\uDCBF 2160p",
+                streamFilename = "uO0oEHbWT6Vsr7Pw6Wku0.mkv",
+                streamSubtitle = "Midsommar (2019)\n2160p · Dolby Vision · HDR10+",
+            ),
+        )
+    }
+
+    @Test
+    fun usenetPreferredFilenamePreservesReleaseMetadataOverObfuscatedMember() {
+        val release = "Midsommar.2019.Directors.Cut.2160p.UHD.BluRay.DV.HDR10.REMUX-FraMeSToR"
+        assertEquals(
+            release,
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "uO0oEHbWT6Vsr7Pw6Wku0.mkv",
+                releaseFilename = release,
+            ),
+        )
+        assertEquals(
+            "Show.S01E02.2160p.DV.mkv",
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "Show.S01E02.2160p.DV.mkv",
+                releaseFilename = "Show.S01.2160p.DV.Pack",
+            ),
+        )
+    }
 }
