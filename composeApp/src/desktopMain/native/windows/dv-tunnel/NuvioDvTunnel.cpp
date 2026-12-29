@@ -823,6 +823,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
       s->InvalidatePackedCarrier();
       s->perf.Reset();
       s->ClearLiveStatus();
+      CancelPendingFrameCapture();
     }
     if (CNvDvOutput::HasPendingPreEnterState())
     {
@@ -927,6 +928,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
       s->perf.Reset();
       gActive.store(false);
       gActiveFps.store(0.0);
+      CancelPendingFrameCapture();
       std::lock_guard<std::mutex> lock(gStatusMutex);
       gLiveStatus.active = false;
     }
@@ -997,6 +999,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     s->perf.Reset();
     gActive.store(false);
     gActiveFps.store(0.0);
+    CancelPendingFrameCapture();
     s->enterFailedForStream = false;
   }
 
@@ -1008,6 +1011,8 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     if (!s->EnsureCarrierInitialized())
     {
       s->enterFailedForStream = true;
+      if (CNvDvOutput::HasPendingPreEnterState())
+        CNvDvOutput::RestorePendingPreEnterHdr();
       if (gCandidate.exchange(false))
         NotifyCandidateStateChanged();
       return NUVIO_DV_FALLBACK;
@@ -1022,6 +1027,8 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
                     effectiveFps, f->fps, speed);
       CNvDvOutput::Log(NUVIO_DV_LOG_WARNING, buf);
       s->enterFailedForStream = true;
+      if (CNvDvOutput::HasPendingPreEnterState())
+        CNvDvOutput::RestorePendingPreEnterHdr();
       if (gCandidate.exchange(false))
         NotifyCandidateStateChanged();
       return NUVIO_DV_FALLBACK;
@@ -1138,10 +1145,14 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
 
   // Fast path for paused HUD / cursor / subtitle redraws of the exact same video frame:
   // carrierFrame already holds the packed DV carrier + RPU packets, so skip Resolve/Tables/Pack.
+  // Guard against mpv's MP_NOPTS_VALUE (-0x1p63) or non-finite PTS so frames lacking timestamps
+  // that reuse a decoder texture slice never alias the previous frame.
+  const bool hasValidPts = std::isfinite(f->pts) && f->pts > -1e18;
   const bool canReuseCarrier =
-      s->hasPackedCarrier && f->bl_tex == s->lastBlTex && f->bl_slice == s->lastBlSlice &&
-      f->pts == s->lastPts && f->width == s->lastWidth && f->height == s->lastHeight &&
-      wholeCanvasActive == s->lastWholeCanvas && s->lastPacketCount > 0;
+      hasValidPts && s->hasPackedCarrier && f->bl_tex == s->lastBlTex &&
+      f->bl_slice == s->lastBlSlice && f->pts == s->lastPts && f->width == s->lastWidth &&
+      f->height == s->lastHeight && wholeCanvasActive == s->lastWholeCanvas &&
+      s->lastPacketCount > 0;
 
   double resolveMs = 0.0;
   double prepMs = 0.0;
@@ -1330,8 +1341,7 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
   }
 
   // Fulfill any on-demand pause-frame SDR capture from the clean packed carrier (zero HUD/subs).
-  if (gCapturePending.load(std::memory_order_acquire) && s->hasPackedCarrier &&
-      s->lastCaptureTransform.has_value())
+  if (gCapturePending.load(std::memory_order_acquire))
   {
     uint64_t reqGen = 0;
     unsigned maxSide = 1280;
@@ -1347,8 +1357,10 @@ NUVIO_DV_API int nuvio_dv_session_render_frame(NuvioDvSession *s,
     {
       std::vector<std::uint8_t> rgba;
       unsigned outW = 0, outH = 0;
-      const bool ok = s->carrier.CaptureSdrRgba(s->carrierFrame.Get(), s->lastPicture,
-                                                *s->lastCaptureTransform, maxSide, rgba, outW, outH);
+      const bool ok = s->hasPackedCarrier && s->lastCaptureTransform.has_value() &&
+                      s->carrier.CaptureSdrRgba(s->carrierFrame.Get(), s->lastPicture,
+                                                *s->lastCaptureTransform, maxSide, rgba, outW,
+                                                outH);
       std::lock_guard<std::mutex> lock(gCaptureMutex);
       if (reqGen == gCaptureReqGen)
       {

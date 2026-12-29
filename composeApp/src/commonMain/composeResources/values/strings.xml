@@ -2110,6 +2110,7 @@
     <string name="settings_playback_desktop_match_refresh_rate_desc">While a video plays, switches the monitor to a refresh rate its frame rate divides evenly (24 fps to 24 or 120 Hz, 25 fps to 50 Hz) to remove judder, and switches back when the player closes. The screen may go black for a moment at each switch.</string>
     <string name="settings_playback_desktop_dolby_vision_output">TV-led Dolby Vision (NVIDIA)</string>
     <string name="settings_playback_desktop_dolby_vision_output_desc">Sends native TV-led Dolby Vision (Profiles 5, 7 MEL/FEL, 8.1) over direct HDMI on NVIDIA GPUs. Requires a TV-led Dolby Vision display and temporarily turns Windows HDR off and switches to 8-bit RGB while playing.</string>
+    <string name="settings_playback_desktop_dolby_vision_tonemap_bypass_note">Currently bypassed while HDR Mode is set to Always tone map to SDR.</string>
     <string name="settings_playback_desktop_dolby_vision_prefer_60hz">Prefer 60 Hz Dolby Vision</string>
     <string name="settings_playback_desktop_dolby_vision_prefer_60hz_desc">Uses 59.94/60 Hz (or 50 Hz for PAL) instead of dropping to 23.976/24 Hz. Makes the pointer and UI smoother and avoids HDMI re-syncs when changing playback speed; relies on your TV's 24p pulldown (such as Real Cinema).</string>
     <string name="settings_playback_desktop_inverse_tone_mapping_peak">SDR to HDR peak brightness</string>
@@ -4953,6 +4954,13 @@
     <string name="player_hud_mpv_diagnostics">MPV diagnostics</string>
     <string name="player_hud_diagnostics">Diagnostics</string>
     <string name="player_hud_stream_info">Stream info</string>
+    <string name="player_hud_dv_mode_switch">Adjusting TV mode, please wait…</string>
+    <string name="player_hud_xray_identify_cast">Identify Cast (X)</string>
+    <string name="player_hud_xray_scanning">Scanning…</string>
+    <string name="player_hud_xray_in_scene">In scene</string>
+    <string name="player_hud_xray_cast">Cast</string>
+    <string name="player_hud_xray_scene_cast">Scene cast (X-Ray)</string>
+    <string name="player_hud_xray_identify_cast_menu">Identify Cast (X-Ray)</string>
     <string name="player_hud_option">Option</string>
     <string name="player_hud_no_addon_subtitles_loaded">No addon subtitles loaded</string>
     <string name="player_hud_no_tracks_available">No tracks available</string>

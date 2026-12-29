@@ -1174,7 +1174,9 @@ val prepareWindowsPlayerRuntime = tasks.register<Sync>("prepareWindowsPlayerRunt
             }
         }
         if (useCustomLibmpv) {
-            from(windowsCustomLibmpvFile)
+            from(windowsCustomLibmpvFile) {
+                rename { "libmpv-2.dll" }
+            }
         }
         // mpv's VapourSynth filter opens this fixed filename at runtime. Ship the alias in the
         // image instead of creating another executable file on first launch.
@@ -1482,8 +1484,11 @@ if (isWindowsHost) {
     ).forEach { (taskName, relativeImagePath) ->
         tasks.matching { it.name == taskName }.configureEach {
             notCompatibleWithConfigurationCache("Stages and verifies the Windows native runtime in the jpackage app image.")
-            // The engine DLL is staged beside Nuvio.exe only (not via the jar), so it must be an
-            // input here or a rebuilt DLL never reaches an otherwise up-to-date app image.
+            // Native DLLs / runtime binaries staged beside Nuvio.exe (not via the lean JAR) must
+            // be declared as inputs so rebuilt player_bridge / dv-tunnel / libmpv binaries never
+            // leave createDistributable up-to-date with stale copies.
+            inputs.files(windowsPlayerBridgeOutput).optional()
+            inputs.dir(windowsPlayerRuntimeOutput).optional()
             inputs.files(nuvioEngineOutput).optional()
             inputs.files(quickJsOutput).optional()
             inputs.files(whisperOutput).optional()

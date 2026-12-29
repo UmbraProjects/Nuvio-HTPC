@@ -1944,7 +1944,9 @@ const renderPauseCast = () => {
   pauseCast.classList.toggle("has-in-scene", hasInScene);
   pauseCast.classList.toggle("xray-scanning", scanning);
   if (pauseCastLabel) {
-    pauseCastLabel.textContent = hasInScene ? "In scene" : "Cast";
+    pauseCastLabel.textContent = hasInScene
+      ? hudText("player_hud_xray_in_scene", "In scene")
+      : hudText("player_hud_xray_cast", "Cast");
   }
   const key = JSON.stringify(cast.map(member => [member.name, member.role, member.photo, Boolean(member.inScene)]));
   if (key === pauseCastRenderKey) return;
@@ -1964,7 +1966,7 @@ const renderPauseCast = () => {
       line.className = "pause-cast-divider-line";
       const label = document.createElement("span");
       label.className = "pause-cast-divider-label";
-      label.textContent = "Cast";
+      label.textContent = hudText("player_hud_xray_cast", "Cast");
       divider.append(line, label);
       nodes.push(divider);
       insertedDivider = true;
@@ -2091,6 +2093,7 @@ const renderPauseMetadataOverlay = showOpening => {
   pauseSource.hidden = !(sourceTitleText || sourceProviderText);
   if (pauseXRayButton) {
     const showXRayAction = Boolean(
+      showOverlay &&
       state.pauseOverlayXRayManualOnly &&
       !state.isPlaying &&
       !state.isLoading &&
@@ -2103,7 +2106,9 @@ const renderPauseMetadataOverlay = showOpening => {
     pauseXRayButton.classList.toggle("scanning", scanning);
     pauseXRayButton.classList.toggle("scanned", scanned);
     if (pauseXRayButtonLabel) {
-      pauseXRayButtonLabel.textContent = scanning ? "Scanning…" : "Identify Cast (X)";
+      pauseXRayButtonLabel.textContent = scanning
+        ? hudText("player_hud_xray_scanning", "Scanning\u2026")
+        : hudText("player_hud_xray_identify_cast", "Identify Cast (X)");
     }
   }
   pauseMetadataOverlay.classList.toggle("visible", showOverlay);
@@ -2125,6 +2130,7 @@ const suppressPauseMetadataForPlaybackInteraction = () => {
 window.nuvioTriggerPauseOverlayXRay = () => {
   const durationMs = Math.max(0, Number(state.durationMs) || 0);
   if (
+    activeModal ||
     !state.pauseOverlayXRayManualOnly ||
     state.pauseOverlayEnabled === false ||
     state.isPlaying ||
@@ -4153,6 +4159,7 @@ const QUICK_TILES = [
   ["Info", () => openStreamInfoFromMenu(), null, null],
   ["Stats", () => executeContextAction("toggleMpvDiagnostics"), null, "mpvDiagnosticsEnabled"],
   ["Failover", () => toggleFailoverFromMenu(), null, "streamFailoverEnabled", true],
+  ["X-Ray", () => window.nuvioTriggerPauseOverlayXRay(), null, null, true, "xrayManualAction"],
 ];
 function openStreamInfoFromMenu() {
   if (root.classList.contains("tv-menus")) {
@@ -4175,13 +4182,14 @@ const buildQuickTiles = parent => {
   title.className = "context-menu-quick-title";
   title.textContent = "Quick actions";
   row.appendChild(title);
-  QUICK_TILES.forEach(([label, run, valueField, toggleKey, youTubeHidden]) => {
+  QUICK_TILES.forEach(([label, run, valueField, toggleKey, youTubeHidden, actionFlag]) => {
     const tile = document.createElement("button");
     tile.type = "button";
     tile.className = "context-menu-item context-menu-quick-tile";
     tile.setAttribute("role", "menuitem");
     if (toggleKey) tile.dataset.quickToggle = toggleKey;
     if (youTubeHidden) tile.dataset.youtubeHidden = "true";
+    if (actionFlag) tile.dataset.diagnosticsAction = actionFlag;
     const name = document.createElement("span");
     name.className = "context-menu-quick-name";
     name.textContent = label;
@@ -4224,12 +4232,12 @@ const DIAGNOSTICS_ROWS = [
     state = { ...state, pauseOverlayEnabled: next };
     send("togglePauseOverlay", next ? 1 : 0);
   }, null, "pauseOverlayEnabled"],
-  ["Scene cast (X-Ray)", null, () => {
+  ["Scene cast (X-Ray)", "player_hud_xray_scene_cast", () => {
     const next = state.pauseOverlayXRayEnabled === false;
     state = { ...state, pauseOverlayXRayEnabled: next };
     send("togglePauseOverlayXRay", next ? 1 : 0);
   }, null, "pauseOverlayXRayEnabled", true],
-  ["Identify Cast (X-Ray)", null, () => {
+  ["Identify Cast (X-Ray)", "player_hud_xray_identify_cast_menu", () => {
     window.nuvioTriggerPauseOverlayXRay();
   }, "xrayManualAction", null, true],
 ];
@@ -4321,14 +4329,15 @@ const refreshQuickTiles = () => {
     const toggleKey = tile.dataset.quickToggle;
     if (toggleKey) tile.classList.toggle("is-on", Boolean(contextMenuValue(toggleKey)));
   });
-  contextMenu.querySelectorAll(".context-menu-quick-section .context-menu-group[data-diagnostics-action='xrayManualAction']").forEach(group => {
-    group.hidden = !(
-      state.pauseOverlayXRayManualOnly &&
-      state.pauseOverlayEnabled !== false &&
-      !state.isPlaying &&
-      !state.isLoading &&
-      Number(state.durationMs) > 0
-    );
+  const xrayManualAvailable = Boolean(
+    state.pauseOverlayXRayManualOnly &&
+    state.pauseOverlayEnabled !== false &&
+    !state.isPlaying &&
+    !state.isLoading &&
+    Number(state.durationMs) > 0,
+  );
+  contextMenu.querySelectorAll("[data-diagnostics-action='xrayManualAction']").forEach(el => {
+    el.hidden = !xrayManualAvailable;
   });
   contextMenu.querySelectorAll(".context-menu-quick-section .context-menu-item[data-quick-toggle]").forEach(row => {
     const enabled = Boolean(contextMenuValue(row.dataset.quickToggle));
@@ -6443,7 +6452,8 @@ let dvModeSwitchActive = false;
 let dvModeSwitchMessage = "";
 
 const dvModeSwitchDisplayText = () =>
-  String(dvModeSwitchMessage || "").trim() || "Adjusting TV mode, please wait\u2026";
+  String(dvModeSwitchMessage || "").trim() ||
+  hudText("player_hud_dv_mode_switch", "Adjusting TV mode, please wait\u2026");
 
 const renderDvModeSwitchBanner = suppress => {
   if (!dvModeSwitchBanner) return false;
@@ -8238,7 +8248,10 @@ const closeChoiceCard = answer => {
   if (choiceCardKeys) document.removeEventListener("keydown", choiceCardKeys, true);
   choiceCardKeys = null;
   el.style.opacity = "0";
-  window.setTimeout(() => el.remove(), 260);
+  window.setTimeout(() => {
+    el.remove();
+    syncHudSurfaceVisible();
+  }, 260);
   send("iptvChoice", answer);
 };
 // fork:live-tv-reminder-card - [timeoutMs] (optional) closes the card by itself, answering -1.
@@ -8291,6 +8304,7 @@ window.nuvioShowChoice = (title, line, options, focused, timeoutMs) => {
   el.appendChild(row);
   document.body.appendChild(el);
   choiceCardEl = el;
+  syncHudSurfaceVisible();
   choiceCardKeys = event => {
     const key = event.key;
     if (key === "ArrowLeft" || key === "ArrowUp") at = (at + labels.length - 1) % labels.length;
@@ -8777,12 +8791,14 @@ function syncHudSurfaceVisible(chromeState) {
   const scoreCardShown = Boolean(scoreCardEl);
   const choiceCardShown = Boolean(choiceCardEl);
   const dvModeSwitchShown = Boolean(dvModeSwitchBanner && dvModeSwitchBanner.classList.contains("visible"));
+  const alwaysShowClockShown = Boolean(state.alwaysShowClock);
   const hudSurfaceVisible = Boolean(
     !lastHudChromeState.isChromeHidden ||
     lastHudChromeState.showError ||
     lastHudChromeState.showOpening ||
     lastHudChromeState.showBuffering ||
     dvModeSwitchShown ||
+    alwaysShowClockShown ||
     pauseOverlayShown ||
     state.postShowInput ||
     skipPromptShown ||
@@ -10699,6 +10715,7 @@ document.addEventListener("keydown", event => {
       !event.ctrlKey &&
       !event.altKey &&
       !event.metaKey &&
+      !event.shiftKey &&
       !event.repeat &&
       window.nuvioTriggerPauseOverlayXRay()
     ) {

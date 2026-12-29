@@ -2047,7 +2047,9 @@ private fun settingsSearchEntries(
             PlaybackSearchRow(
                 "pause-overlay-xray",
                 resolve(Res.string.settings_playback_pause_overlay_xray),
-                resolve(Res.string.settings_playback_pause_overlay_xray_description),
+                "${resolve(Res.string.settings_playback_pause_overlay_xray_description)} " +
+                    "(${resolve(Res.string.settings_playback_pause_overlay_xray_mode_local)} / " +
+                    "${resolve(Res.string.settings_playback_pause_overlay_xray_mode_online)})",
             ),
         ),
     )

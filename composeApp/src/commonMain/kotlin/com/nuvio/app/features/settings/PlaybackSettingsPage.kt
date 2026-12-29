@@ -1431,24 +1431,35 @@ private fun PlaybackSettingsSection(
                             modifier = Modifier.settingsScrollAnchor(SettingsScrollAnchor.HdrMode),
                             onSelected = PlayerSettingsRepository::setDesktopHdrMode,
                         )
-                        SettingsGroupDivider(isTablet = isTablet)
-                        SettingsSwitchRow(
-                            title = stringResource(Res.string.settings_playback_desktop_dolby_vision_output),
-                            description = stringResource(Res.string.settings_playback_desktop_dolby_vision_output_desc),
-                            checked = autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled,
-                            isTablet = isTablet,
-                            onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionOutputEnabled,
-                            modifier = Modifier.settingsScrollAnchor(SettingsScrollAnchor.DolbyVisionOutput),
-                        )
-                        if (autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled) {
+                        if (isWindows) {
                             SettingsGroupDivider(isTablet = isTablet)
+                            val dvBaseDesc = stringResource(Res.string.settings_playback_desktop_dolby_vision_output_desc)
+                            val dvBypassNote = if (
+                                autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled &&
+                                autoPlayPlayerSettings.desktopHdrMode == DesktopHdrMode.AlwaysTonemap
+                            ) {
+                                "\n" + stringResource(Res.string.settings_playback_desktop_dolby_vision_tonemap_bypass_note)
+                            } else {
+                                ""
+                            }
                             SettingsSwitchRow(
-                                title = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz),
-                                description = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz_desc),
-                                checked = autoPlayPlayerSettings.desktopDolbyVisionPrefer60Hz,
+                                title = stringResource(Res.string.settings_playback_desktop_dolby_vision_output),
+                                description = dvBaseDesc + dvBypassNote,
+                                checked = autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled,
                                 isTablet = isTablet,
-                                onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionPrefer60Hz,
+                                onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionOutputEnabled,
+                                modifier = Modifier.settingsScrollAnchor(SettingsScrollAnchor.DolbyVisionOutput),
                             )
+                            if (autoPlayPlayerSettings.desktopDolbyVisionOutputEnabled) {
+                                SettingsGroupDivider(isTablet = isTablet)
+                                SettingsSwitchRow(
+                                    title = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz),
+                                    description = stringResource(Res.string.settings_playback_desktop_dolby_vision_prefer_60hz_desc),
+                                    checked = autoPlayPlayerSettings.desktopDolbyVisionPrefer60Hz,
+                                    isTablet = isTablet,
+                                    onCheckedChange = PlayerSettingsRepository::setDesktopDolbyVisionPrefer60Hz,
+                                )
+                            }
                         }
                         SettingsGroupDivider(isTablet = isTablet)
                         SettingsSwitchRow(
@@ -2755,6 +2766,9 @@ private fun PlaybackSettingsSection(
                         onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlaySourceEnabled,
                     )
                     SettingsGroupDivider(isTablet = isTablet)
+                    val xrayAnchorModifier = Modifier.settingsScrollAnchor(
+                        SettingsScrollAnchor.searchKey("pause-overlay-xray"),
+                    )
                     if (com.nuvio.app.features.player.OnlineXRayService.isConfigured) {
                         SettingsChoiceRow(
                             title = stringResource(Res.string.settings_playback_pause_overlay_xray),
@@ -2763,7 +2777,9 @@ private fun PlaybackSettingsSection(
                                 SettingsChoiceOption(it, stringResource(it.labelRes))
                             },
                             selectedValue = autoPlayPlayerSettings.desktopPauseOverlayXRayMode,
+                            enabled = autoPlayPlayerSettings.desktopPauseOverlayEnabled,
                             isTablet = isTablet,
+                            modifier = xrayAnchorModifier,
                             onSelected = PlayerSettingsRepository::setDesktopPauseOverlayXRayMode,
                         )
                     } else {
@@ -2773,7 +2789,9 @@ private fun PlaybackSettingsSection(
                                 Res.string.settings_playback_pause_overlay_xray_description,
                             ),
                             checked = autoPlayPlayerSettings.desktopPauseOverlayXRayEnabled,
+                            enabled = autoPlayPlayerSettings.desktopPauseOverlayEnabled,
                             isTablet = isTablet,
+                            modifier = xrayAnchorModifier,
                             onCheckedChange = PlayerSettingsRepository::setDesktopPauseOverlayXRayEnabled,
                         )
                     }

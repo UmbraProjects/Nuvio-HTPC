@@ -1170,9 +1170,19 @@ private fun EpisodeHorizontalRow(
                 fallbackVideoId = episode.id,
             )
             val episodeProgressEntry = progressByVideoId.progressForEpisodeVideo(episodeVideoId, episode.id)
+            val cardHoverSource = remember(episodeVideoId) { MutableInteractionSource() }
+            val cardHovered by cardHoverSource.collectIsHoveredAsState()
+            LaunchedEffect(cardHovered, index) {
+                if (cardHovered) {
+                    hoveredEpisodeIndex = index
+                } else if (hoveredEpisodeIndex == index) {
+                    hoveredEpisodeIndex = null
+                }
+            }
             NuvioShelfItemSlot(
                 focused = index == focusedEpisodeIndex || (focusedEpisodeIndex == null && index == hoveredEpisodeIndex),
                 onHover = { hoveredEpisodeIndex = index },
+                modifier = Modifier.hoverable(cardHoverSource),
             ) {
                 EpisodeHorizontalCard(
                     video = episode,
@@ -2415,6 +2425,8 @@ private fun EpisodeOverviewText(
     highlighted: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    var measuredClipHeightPx by remember(text, maxLines, style) { mutableIntStateOf(0) }
+
     if (!highlighted || maxLines <= 0) {
         Text(
             text = text,
@@ -2423,6 +2435,15 @@ private fun EpisodeOverviewText(
             color = color,
             maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
+            onTextLayout = { result ->
+                if (maxLines > 0 && result.lineCount > 0) {
+                    val lastVisibleLine = minOf(result.lineCount, maxLines) - 1
+                    val exactPx = ceil(result.getLineBottom(lastVisibleLine)).toInt()
+                    if (exactPx > 0 && exactPx != measuredClipHeightPx) {
+                        measuredClipHeightPx = exactPx
+                    }
+                }
+            },
         )
         return
     }
@@ -2430,7 +2451,6 @@ private fun EpisodeOverviewText(
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
     val textAlpha = remember(text) { Animatable(1f) }
-    var measuredClipHeightPx by remember(text, maxLines, style) { mutableIntStateOf(0) }
 
     val fallbackLineHeight = when {
         style.lineHeight.isSpecified -> style.lineHeight
@@ -2482,9 +2502,7 @@ private fun EpisodeOverviewText(
             .graphicsLayer {
                 alpha = textAlpha.value
                 val currentMax = scrollState.maxValue.takeIf { it in 1 until Int.MAX_VALUE } ?: 0
-                val currentScroll = scrollState.value.toFloat()
-                val needsEdgeFade = currentMax > 0 && currentScroll > 0.5f && (currentMax - currentScroll) > 0.5f
-                compositingStrategy = if (needsEdgeFade) {
+                compositingStrategy = if (currentMax > 0) {
                     CompositingStrategy.Offscreen
                 } else {
                     CompositingStrategy.Auto
@@ -2497,14 +2515,13 @@ private fun EpisodeOverviewText(
                     val currentScroll = scrollState.value.toFloat()
                     val fadeHeight = edgeFadePx.coerceAtMost(size.height * 0.28f)
                     if (fadeHeight > 0.5f) {
-                        val strength = (minOf(currentScroll, currentMax - currentScroll) / fadeHeight)
-                            .coerceIn(0f, 1f)
-                        if (strength > 0.01f) {
-                            val edgeAlpha = 1f - strength
+                        val topStrength = (currentScroll / fadeHeight).coerceIn(0f, 1f)
+                        val bottomStrength = ((currentMax - currentScroll) / fadeHeight).coerceIn(0f, 1f)
+                        if (topStrength > 0.01f) {
                             drawRect(
                                 brush = Brush.verticalGradient(
                                     colors = listOf(
-                                        Color.Black.copy(alpha = edgeAlpha),
+                                        Color.Black.copy(alpha = 1f - topStrength),
                                         Color.Black,
                                     ),
                                     startY = 0f,
@@ -2514,11 +2531,13 @@ private fun EpisodeOverviewText(
                                 size = Size(size.width, fadeHeight),
                                 blendMode = BlendMode.DstIn,
                             )
+                        }
+                        if (bottomStrength > 0.01f) {
                             drawRect(
                                 brush = Brush.verticalGradient(
                                     colors = listOf(
                                         Color.Black,
-                                        Color.Black.copy(alpha = edgeAlpha),
+                                        Color.Black.copy(alpha = 1f - bottomStrength),
                                     ),
                                     startY = size.height - fadeHeight,
                                     endY = size.height,

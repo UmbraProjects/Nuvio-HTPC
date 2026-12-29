@@ -281,18 +281,21 @@ object TmdbMetadataService {
     /**
      * Fetches up to [limit] portrait URLs (`w342`) for [personId] via `/person/{id}/images`,
      * ranked by TMDB votes so X-Ray face recognition can match actors across multiple angles/ages.
+     * Returns `null` when TMDB is disabled or the request fails so callers never negative-cache
+     * transient/offline failures.
      */
     suspend fun fetchPersonProfileImages(
         personId: Int,
         limit: Int = 3,
-    ): List<String> {
+    ): List<String>? {
         if (personId <= 0 || limit <= 0) return emptyList()
+        if (!TmdbSettingsRepository.snapshot().enabled) return null
         personProfileImagesCache[personId]?.let { cached ->
             return cached.take(limit)
         }
         val response = fetch<TmdbPersonImagesResponse>(
             endpoint = "person/$personId/images",
-        ) ?: return emptyList()
+        ) ?: return null
         val urls = response.profiles
             .asSequence()
             .filter { !it.filePath.isNullOrBlank() }

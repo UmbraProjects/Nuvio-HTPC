@@ -197,9 +197,23 @@ class PlaybackStartupOptionsTest {
     fun usenetPreferredFilenamePreservesReleaseMetadataOverObfuscatedMember() {
         val release = "Midsommar.2019.Directors.Cut.2160p.UHD.BluRay.DV.HDR10.REMUX-FraMeSToR"
         assertEquals(
-            release,
+            "$release.mkv",
             com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
                 engineFilename = "uO0oEHbWT6Vsr7Pw6Wku0.mkv",
+                releaseFilename = release,
+            ),
+        )
+        assertEquals(
+            "$release.mp4",
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "a1b2c3d4-e5f6-7890-abcd-ef1234567890.mp4",
+                releaseFilename = release,
+            ),
+        )
+        assertEquals(
+            "$release.mkv",
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "8472910472819472.mkv",
                 releaseFilename = release,
             ),
         )
@@ -208,6 +222,21 @@ class PlaybackStartupOptionsTest {
             com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
                 engineFilename = "Show.S01E02.2160p.DV.mkv",
                 releaseFilename = "Show.S01.2160p.DV.Pack",
+            ),
+        )
+        // CamelCase titles/episodes with trailing digits must not be misclassified as obfuscated.
+        assertEquals(
+            "BladeRunner2049.mkv",
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "BladeRunner2049.mkv",
+                releaseFilename = "Pack.Release",
+            ),
+        )
+        assertEquals(
+            "ShowTitleEp03.mkv",
+            com.nuvio.app.features.usenet.preferredUsenetPlaybackFilename(
+                engineFilename = "ShowTitleEp03.mkv",
+                releaseFilename = "Show.S01.Pack",
             ),
         )
     }

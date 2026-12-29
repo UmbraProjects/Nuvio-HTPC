@@ -609,6 +609,11 @@ internal fun resolveEffectiveXRayMode(
 @Composable
 private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
     val effectiveXRayMode = resolveEffectiveXRayMode(playerSettingsUiState.desktopPauseOverlayXRayMode)
+    // Monotonic token tracking: never reset xrayManualScanRequestToken to 0 on episode switch so
+    // Episode 2's first scan can never collide with Episode 1's handledManualScanToken, and track
+    // active scan ID so a cancelled scan's finally block never clears a newer scan's spinner.
+    var handledManualScanToken by remember { mutableStateOf(xrayManualScanRequestToken) }
+    var activeXRayScanId by remember { mutableStateOf(0L) }
 
     LaunchedEffect(parentMetaType, parentMetaId, activeSeasonNumber, activeEpisodeNumber) {
         playerEpisodeCast = emptyList()
@@ -616,9 +621,10 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         xraySceneMatches = emptyList()
         xrayOnlineExtraCast = emptyList()
         xrayApiCast = null
+        activeXRayScanId += 1L
         xrayScanInProgress = false
         xrayLastScannedPositionBucket = -1L
-        xrayManualScanRequestToken = 0L
+        handledManualScanToken = xrayManualScanRequestToken
         val sessionKey = "$parentMetaType:$parentMetaId:${activeSeasonNumber ?: -1}:${activeEpisodeNumber ?: -1}"
         PlayerXRayRecognizer.resetSession(sessionKey)
     }
@@ -626,8 +632,10 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
     LaunchedEffect(effectiveXRayMode) {
         xraySceneMatches = emptyList()
         xrayOnlineExtraCast = emptyList()
+        activeXRayScanId += 1L
         xrayScanInProgress = false
         xrayLastScannedPositionBucket = -1L
+        handledManualScanToken = xrayManualScanRequestToken
         if (effectiveXRayMode != DesktopPauseOverlayXRayMode.Online) {
             xrayApiCast = null
         }
@@ -675,7 +683,7 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         val cast = withContext(Dispatchers.IO) {
             OnlineXRayService.client.cast(title)
         }
-        if (cast != null) {
+        if (cast != null && xrayApiCast == null) {
             xrayApiCast = cast
         }
     }
@@ -695,6 +703,7 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         playerController,
     ) {
         if (!isPausedForXRay) {
+            activeXRayScanId += 1L
             xrayScanInProgress = false
             if (xraySceneMatches.isNotEmpty()) xraySceneMatches = emptyList()
             if (xrayOnlineExtraCast.isNotEmpty()) xrayOnlineExtraCast = emptyList()
@@ -703,8 +712,9 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         }
 
         if (effectiveXRayMode == DesktopPauseOverlayXRayMode.Online) {
-            // Keep explicit `/look` results intact while staying at the same paused position.
-            if (positionBucket == xrayLastScannedPositionBucket) return@LaunchedEffect
+            // Keep explicit `/look` results (and in-flight `more=true` interim results) intact
+            // while staying at the same paused position or while a manual scan is active.
+            if (xrayScanInProgress || positionBucket == xrayLastScannedPositionBucket) return@LaunchedEffect
             val apiCast = xrayApiCast
             val nearPeople = apiCast?.near(playbackSnapshot.positionMs / 1000.0).orEmpty()
             if (nearPeople.isNotEmpty()) {
@@ -733,6 +743,8 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         val controller = playerController ?: return@LaunchedEffect
         // Brief settle so quick spacebar taps or seek steps don't trigger a frame grab.
         delay(XRAY_PAUSE_SETTLE_MS)
+        val scanId = activeXRayScanId + 1L
+        activeXRayScanId = scanId
         xrayScanInProgress = true
         try {
             val frame = withContext(Dispatchers.Default) { controller.captureVideoFrame(maxSide = 1920) }
@@ -774,13 +786,14 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         } catch (_: Throwable) {
             // Keep static cast order if frame capture or inference fails.
         } finally {
-            xrayScanInProgress = false
+            if (activeXRayScanId == scanId) {
+                xrayScanInProgress = false
+            }
         }
     }
 
     // Online mode explicit scan: runs only when the viewer clicks "Identify Cast" or presses X
     // while paused, cancelling automatically on resume or seek, with graceful local fallback.
-    var handledManualScanToken by remember { mutableStateOf(0L) }
     LaunchedEffect(
         xrayManualScanRequestToken,
         effectiveXRayMode,
@@ -790,9 +803,13 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
     ) {
         val requestToken = xrayManualScanRequestToken
         if (requestToken <= 0L || requestToken == handledManualScanToken) return@LaunchedEffect
+        // Always consume the token immediately so an ineligible press (e.g. right as playback
+        // resumes or during a controller swap) can never auto-upload a frame on a later pause.
+        handledManualScanToken = requestToken
         if (!isPausedForXRay || effectiveXRayMode != DesktopPauseOverlayXRayMode.Online) return@LaunchedEffect
         val controller = playerController ?: return@LaunchedEffect
-        handledManualScanToken = requestToken
+        val scanId = activeXRayScanId + 1L
+        activeXRayScanId = scanId
         xrayScanInProgress = true
         try {
             val season = activeSeasonNumber
@@ -905,7 +922,9 @@ private fun PlayerScreenRuntime.BindPauseOverlayXRayEffect() {
         } catch (_: Throwable) {
             // Keep existing cast order if recognition fails.
         } finally {
-            xrayScanInProgress = false
+            if (activeXRayScanId == scanId) {
+                xrayScanInProgress = false
+            }
         }
     }
 }

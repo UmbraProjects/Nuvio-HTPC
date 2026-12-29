@@ -24,6 +24,7 @@
 #include <cstring>
 #include <cwchar>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -125,10 +126,16 @@ LogCallback gLogCb;
 std::mutex gRefusalLock;
 std::string gLastRefusal;
 
+struct PreColourWorkerState
+{
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool cancel{false};
+  bool done{false};
+};
+
 std::mutex gPreEnterHdrLock;
-std::condition_variable gPreColourCv;
-std::thread gPreColourThread;
-bool gPreColourCancel = false;
+std::shared_ptr<PreColourWorkerState> gPreColourWorker;
 bool gHasPreTurnedOffHdr = false;
 LUID gPreTurnedOffHdrAdapter{};
 UINT32 gPreTurnedOffHdrId = 0;
@@ -143,17 +150,25 @@ std::atomic<bool> gHandoffPending{false};
 
 void WaitForPreEnterColourWorker(bool cancelPending)
 {
-  std::thread worker;
+  std::shared_ptr<PreColourWorkerState> worker;
   {
     std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
-    if (cancelPending)
-      gPreColourCancel = true;
-    worker = std::move(gPreColourThread);
+    worker = gPreColourWorker;
   }
-  if (cancelPending)
-    gPreColourCv.notify_all();
-  if (worker.joinable())
-    worker.join();
+  if (!worker)
+    return;
+  {
+    std::unique_lock<std::mutex> lk(worker->mutex);
+    if (cancelPending)
+    {
+      worker->cancel = true;
+      worker->cv.notify_all();
+    }
+    worker->cv.wait(lk, [&] { return worker->done; });
+  }
+  std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+  if (gPreColourWorker == worker)
+    gPreColourWorker.reset();
 }
 
 void LogMsg(int level, const std::string& msg)
@@ -989,7 +1004,6 @@ struct CNvDvOutput::Impl
   std::optional<NV_COLOR_DATA> originalColour;
   NvU32 colourDisplayId{};
   bool fixedRefreshProfileApplied{};
-  bool createdFixedRefreshForEnter{};
   bool keepFixedRefreshAcrossLeave{};
   bool lastEnterFailedDueToVrrAfterProfileCreate{};
   bool turnedWindowsHdrOff{};
@@ -1204,7 +1218,7 @@ bool CNvDvOutput::HasPendingPreEnterState()
 {
   std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
   return gHasPreTurnedOffHdr || gHasPreSwitchedColour || gPreColourCommittedAfterHdrOff ||
-         gPreSetFixedRefresh || gPreColourThread.joinable();
+         gPreSetFixedRefresh || (gPreColourWorker != nullptr);
 }
 
 bool CNvDvOutput::PrepareBeforeVo(HWND hwnd)
@@ -1274,96 +1288,124 @@ bool CNvDvOutput::PrepareBeforeVo(HWND hwnd)
     }
   }
 
-  // Run the 350 ms post-HDR-off settle + 8 bpc RGB commit on a background worker so mpv's
-  // demuxer/seek and WebView2 initialization overlap with the ~1.3 s NVIDIA colour switch.
+  // Run the 350 ms post-HDR-off settle + 8 bpc RGB commit on a detached ref-counted worker so
+  // mpv's demuxer/seek and WebView2 initialization overlap with the ~1.3 s NVIDIA colour switch
+  // without holding a joinable static std::thread across process exit / DLL unload.
   const DisplayTarget targetCopy = *targetOpt;
+  auto workerState = std::make_shared<PreColourWorkerState>();
   {
     std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
-    gPreColourCancel = false;
-    gPreColourThread = std::thread(
-        [gdiName, targetCopy, turnedHdrOffHere]()
+    gPreColourWorker = workerState;
+  }
+  std::thread(
+      [workerState, gdiName, targetCopy, turnedHdrOffHere]()
+      {
+        struct DoneGuard
         {
-          if (turnedHdrOffHere)
+          std::shared_ptr<PreColourWorkerState> state;
+          ~DoneGuard()
           {
-            std::unique_lock<std::mutex> lk(gPreEnterHdrLock);
-            if (gPreColourCv.wait_for(lk, std::chrono::milliseconds(350),
-                                      [] { return gPreColourCancel; }))
-              return;
+            std::lock_guard<std::mutex> lk(state->mutex);
+            state->done = true;
+            state->cv.notify_all();
           }
+        } doneGuard{workerState};
+
+        if (turnedHdrOffHere)
+        {
+          std::unique_lock<std::mutex> lk(workerState->mutex);
+          if (workerState->cv.wait_for(lk, std::chrono::milliseconds(350),
+                                       [&] { return workerState->cancel; }))
+            return;
+        }
+        {
+          std::lock_guard<std::mutex> lk(workerState->mutex);
+          if (workerState->cancel)
+            return;
+        }
+        if (IsWindowsHdrOn(targetCopy))
+          return;
+        const auto colDisplay = OpenDisplay(gdiName, false);
+        if (!colDisplay)
+          return;
+        const auto colour = GetColour(*colDisplay);
+        if (colour && (colour->data.bpc != NV_BPC_8 ||
+                       colour->data.colorFormat != NV_COLOR_FORMAT_RGB))
+        {
+          NV_COLOR_DATA tunnel = *colour;
+          tunnel.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+          tunnel.data.colorFormat = NV_COLOR_FORMAT_RGB;
+          tunnel.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+          tunnel.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+          tunnel.data.bpc = NV_BPC_8;
+          SaveColour(*colour);
+          const NvAPI_Status st = SetColourInCurrentMode(gdiName, *colDisplay, tunnel);
+          if (st == NVAPI_OK)
           {
             std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
-            if (gPreColourCancel)
-              return;
+            gHasPreSwitchedColour = true;
+            gPreSwitchedOriginalColour = *colour;
+            gPreSwitchedColourDisplayId = *colDisplay;
+            gPreSwitchedColourWasNon8Bpc = (colour->data.bpc != NV_BPC_8);
+            gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
+            LogMsg(NUVIO_DV_LOG_INFO,
+                   "Dolby Vision output: background pre-switch to 8 bpc RGB complete.");
           }
-          if (IsWindowsHdrOn(targetCopy))
-            return;
-          const auto colDisplay = OpenDisplay(gdiName, false);
-          if (!colDisplay)
-            return;
-          const auto colour = GetColour(*colDisplay);
-          if (colour && (colour->data.bpc != NV_BPC_8 ||
-                         colour->data.colorFormat != NV_COLOR_FORMAT_RGB))
+          else
           {
-            NV_COLOR_DATA tunnel = *colour;
-            tunnel.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
-            tunnel.data.colorFormat = NV_COLOR_FORMAT_RGB;
-            tunnel.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
-            tunnel.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
-            tunnel.data.bpc = NV_BPC_8;
+            DeleteFileW(SavedColourFile().c_str());
+            LogMsg(NUVIO_DV_LOG_WARNING,
+                   "Dolby Vision output: background 8 bpc RGB switch failed (" +
+                       std::to_string(static_cast<int>(st)) + "); will retry in Enter().");
+          }
+        }
+        else if (colour && turnedHdrOffHere)
+        {
+          const bool saveDefaultPolicy =
+              (colour->data.colorSelectionPolicy != NV_COLOR_SELECTION_POLICY_USER);
+          NV_COLOR_DATA tenBpc = *colour;
+          tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
+          tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
+          tenBpc.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
+          tenBpc.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
+          tenBpc.data.bpc = NV_BPC_10;
+          NV_COLOR_DATA eightBpc = tenBpc;
+          eightBpc.data.bpc = NV_BPC_8;
+          if (saveDefaultPolicy)
             SaveColour(*colour);
-            const NvAPI_Status st = SetColourInCurrentMode(gdiName, *colDisplay, tunnel);
-            if (st == NVAPI_OK)
+          const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, *colDisplay, tenBpc);
+          if (st10 == NVAPI_OK)
+          {
             {
-              std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
+              std::unique_lock<std::mutex> lk(workerState->mutex);
+              workerState->cv.wait_for(lk, std::chrono::milliseconds(200),
+                                       [&] { return workerState->cancel; });
+            }
+            const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, *colDisplay, eightBpc);
+            std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
+            if (saveDefaultPolicy)
+            {
               gHasPreSwitchedColour = true;
               gPreSwitchedOriginalColour = *colour;
               gPreSwitchedColourDisplayId = *colDisplay;
-              gPreSwitchedColourWasNon8Bpc = (colour->data.bpc != NV_BPC_8);
+            }
+            if (st8 == NVAPI_OK)
+            {
+              gPreColourCommittedAfterHdrOff = true;
+              gPreSwitchedColourWasNon8Bpc = true;
               gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
               LogMsg(NUVIO_DV_LOG_INFO,
-                     "Dolby Vision output: background pre-switch to 8 bpc RGB complete.");
-            }
-            else
-            {
-              DeleteFileW(SavedColourFile().c_str());
-              LogMsg(NUVIO_DV_LOG_WARNING,
-                     "Dolby Vision output: background 8 bpc RGB switch failed (" +
-                         std::to_string(static_cast<int>(st)) + "); will retry in Enter().");
+                     "Dolby Vision output: background 10 bpc -> 8 bpc RGB pulse complete.");
             }
           }
-          else if (colour && turnedHdrOffHere)
+          else if (saveDefaultPolicy)
           {
-            NV_COLOR_DATA tenBpc = *colour;
-            tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
-            tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
-            tenBpc.data.colorimetry = NV_COLOR_COLORIMETRY_RGB;
-            tenBpc.data.dynamicRange = NV_DYNAMIC_RANGE_VESA;
-            tenBpc.data.bpc = NV_BPC_10;
-            NV_COLOR_DATA eightBpc = tenBpc;
-            eightBpc.data.bpc = NV_BPC_8;
-            const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, *colDisplay, tenBpc);
-            if (st10 == NVAPI_OK)
-            {
-              {
-                std::unique_lock<std::mutex> lk(gPreEnterHdrLock);
-                gPreColourCv.wait_for(lk, std::chrono::milliseconds(200),
-                                      [] { return gPreColourCancel; });
-              }
-              const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, *colDisplay, eightBpc);
-              if (st8 == NVAPI_OK)
-              {
-                std::lock_guard<std::mutex> lk(gPreEnterHdrLock);
-                gPreColourCommittedAfterHdrOff = true;
-                gPreSwitchedColourWasNon8Bpc = true;
-                gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
-                LogMsg(NUVIO_DV_LOG_INFO,
-                       "Dolby Vision output: background 10 bpc -> 8 bpc RGB pulse complete.");
-              }
-            }
+            DeleteFileW(SavedColourFile().c_str());
           }
-          NvAPI_Unload();
-        });
-  }
+        }
+        NvAPI_Unload();
+      })
+      .detach();
 
   LogMsg(NUVIO_DV_LOG_INFO,
          "Dolby Vision output: pre-prepared before VO (hdrOff=" +
@@ -1763,6 +1805,7 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
   const auto targetOpt = FindTarget(gdiName);
   if (!targetOpt || !GetActiveDisplay(*targetOpt).hdmi)
     return PreEnterFixedRefreshStatus::READY;
+  WaitForPreEnterColourWorker(false);
   {
     std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
     if (gPreSetFixedRefresh && !IsWindowsHdrOn(*targetOpt))
@@ -1867,6 +1910,8 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
       }
       else if (colour && turnedHdrOffHere)
       {
+        const bool saveDefaultPolicy =
+            (colour->data.colorSelectionPolicy != NV_COLOR_SELECTION_POLICY_USER);
         NV_COLOR_DATA tenBpc = *colour;
         tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
         tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
@@ -1875,20 +1920,32 @@ PreEnterFixedRefreshStatus CNvDvOutput::EnsureFixedRefreshBeforeEnter()
         tenBpc.data.bpc = NV_BPC_10;
         NV_COLOR_DATA eightBpc = tenBpc;
         eightBpc.data.bpc = NV_BPC_8;
+        if (saveDefaultPolicy)
+          SaveColour(*colour);
         const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, *colDisplay, tenBpc);
         if (st10 == NVAPI_OK)
         {
           Sleep(200);
           const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, *colDisplay, eightBpc);
+          std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
+          if (saveDefaultPolicy)
+          {
+            gHasPreSwitchedColour = true;
+            gPreSwitchedOriginalColour = *colour;
+            gPreSwitchedColourDisplayId = *colDisplay;
+          }
           if (st8 == NVAPI_OK)
           {
-            std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
             gPreColourCommittedAfterHdrOff = true;
             gPreSwitchedColourWasNon8Bpc = true;
             gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
             LogMsg(NUVIO_DV_LOG_INFO,
                    "Dolby Vision output: pre-pulsed 10 bpc -> 8 bpc RGB before VO reinit.");
           }
+        }
+        else if (saveDefaultPolicy)
+        {
+          DeleteFileW(SavedColourFile().c_str());
         }
       }
       NvAPI_Unload();
@@ -1913,7 +1970,6 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
 {
   Impl& d = *m_impl;
   d.lastEnterFailedDueToVrrAfterProfileCreate = false;
-  d.createdFixedRefreshForEnter = false;
   d.keepFixedRefreshAcrossLeave = false;
   ClearRefusal();
   const std::wstring gdiName = DisplayName();
@@ -2225,6 +2281,8 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
       // genuine NVAPI colour commit (matching the working 10 bpc NVCP path), then wait or
       // power-cycle for >24.5 Hz modes.
       const double targetRate = static_cast<double>(format->numerator) / format->denominator;
+      const bool saveDefaultPolicy =
+          (colour->data.colorSelectionPolicy != NV_COLOR_SELECTION_POLICY_USER);
       NV_COLOR_DATA tenBpc = *colour;
       tenBpc.data.colorSelectionPolicy = NV_COLOR_SELECTION_POLICY_USER;
       tenBpc.data.colorFormat = NV_COLOR_FORMAT_RGB;
@@ -2233,9 +2291,16 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
       tenBpc.data.bpc = NV_BPC_10;
       NV_COLOR_DATA eightBpc = tenBpc;
       eightBpc.data.bpc = NV_BPC_8;
+      if (saveDefaultPolicy)
+        SaveColour(*colour);
       const NvAPI_Status st10 = SetColourInCurrentMode(gdiName, d.displayId, tenBpc);
       if (st10 == NVAPI_OK)
       {
+        if (saveDefaultPolicy)
+        {
+          d.originalColour = *colour;
+          d.colourDisplayId = d.displayId;
+        }
         Sleep(200);
         const NvAPI_Status st8 = SetColourInCurrentMode(gdiName, d.displayId, eightBpc);
         d.colourCommittedAfterHdrOff = true;
@@ -2258,6 +2323,8 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
       }
       else
       {
+        if (saveDefaultPolicy)
+          DeleteFileW(SavedColourFile().c_str());
         LogMsg(NUVIO_DV_LOG_WARNING,
                "Dolby Vision output: 10 bpc pulse rejected (" +
                    std::to_string(static_cast<int>(st10)) + "); proceeding with 8 bpc RGB.");
@@ -2310,18 +2377,7 @@ bool CNvDvOutput::Enter(unsigned targetWidth,
 
   if (!WaitForVrrExit(d.displayId, presentBlack))
   {
-    if (d.createdFixedRefreshForEnter)
-    {
-      d.lastEnterFailedDueToVrrAfterProfileCreate = true;
-      d.keepFixedRefreshAcrossLeave = true;
-      LogMsg(NUVIO_DV_LOG_INFO,
-             "Dolby Vision output: VRR stayed active on the pre-profile swapchain; keeping Fixed "
-             "Refresh profile for one-shot VO reinit.");
-    }
-    else
-    {
-      LogRefusal(NUVIO_DV_LOG_ERROR, "G-SYNC VRR kept display out of fixed refresh.");
-    }
+    LogRefusal(NUVIO_DV_LOG_ERROR, "G-SYNC VRR kept display out of fixed refresh.");
     Leave(true, {}, restoreSwapChain);
     return false;
   }
@@ -2415,12 +2471,13 @@ void CNvDvOutput::Leave(bool restoreDisplayExtras,
     {
       std::lock_guard<std::mutex> lock(gPreEnterHdrLock);
       gPreSetFixedRefresh = true;
+      d.fixedRefreshProfileApplied = false;
     }
-    else if (!d.keepFixedRefreshAcrossLeave)
+    else if (restoreDisplayExtras && !d.keepFixedRefreshAcrossLeave)
     {
       SetFixedRefreshProfile(false);
+      d.fixedRefreshProfileApplied = false;
     }
-    d.fixedRefreshProfileApplied = false;
   }
   d.keepFixedRefreshAcrossLeave = false;
 
@@ -2449,7 +2506,9 @@ void CNvDvOutput::Leave(bool restoreDisplayExtras,
         gPreSwitchedOriginalColour = *d.originalColour;
         gPreSwitchedColourDisplayId = d.colourDisplayId;
         gHasPreSwitchedColour = true;
-        gPreSwitchedColourWasNon8Bpc = (d.originalColour->data.bpc != NV_BPC_8);
+        // Outgoing DV session was already settled in 8 bpc RGB; avoid forcing a 2 s display
+        // power-cycle or settle wait on the incoming session during episode/source handoff.
+        gPreSwitchedColourWasNon8Bpc = false;
         gPreSwitchedColourCommittedAt = std::chrono::steady_clock::now();
         d.originalColour.reset();
         transferredAny = true;

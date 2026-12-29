@@ -1515,6 +1515,7 @@ internal class NativePlayerController(
 
     /** Triggers an on-demand Online X-Ray scan when paused and eligible, opening the pause overlay immediately. */
     fun triggerPauseOverlayXRayScanIfAvailable(): Boolean {
+        if (isKeyboardPanelOpen) return false
         val snapshot = controlsState
         if (!snapshot.pauseOverlay.pauseOverlayEnabled || !snapshot.pauseOverlay.pauseOverlayXRayManualOnly) {
             return false

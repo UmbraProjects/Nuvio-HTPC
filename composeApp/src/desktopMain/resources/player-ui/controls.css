@@ -1701,6 +1701,9 @@ button svg * {
   opacity: 1;
   transition-duration: 220ms;
 }
+.pause-metadata-overlay.visible .pause-xray-button {
+  pointer-events: auto;
+}
 
 .pause-metadata-content {
   flex: 1 1 auto;
@@ -5284,7 +5287,7 @@ svg {
   box-shadow: 0 calc(var(--user-scale) * 8px) calc(var(--user-scale) * 24px) rgba(0, 0, 0, .35);
 }
 .pause-xray-button {
-  pointer-events: auto;
+  pointer-events: none;
   display: inline-flex;
   align-items: center;
   gap: calc(var(--user-scale) * 10px);

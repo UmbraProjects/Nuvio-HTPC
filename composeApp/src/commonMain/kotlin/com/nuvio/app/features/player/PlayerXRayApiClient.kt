@@ -121,10 +121,23 @@ internal class XRayApiClient(
         val more: Boolean = false,
     )
 
+    private sealed interface CastResult {
+        data class Ok(val cast: XRayApiCast) : CastResult
+        data object RateLimited : CastResult
+        data object Failed : CastResult
+    }
+
     /** Asks the server for cast + cached spots when playback starts so it can warm up. */
     suspend fun cast(title: XRayApiTitle): XRayApiCast? {
         if (servers.isEmpty() || !title.hasExternalId) return null
-        return inOrder().firstNotNullOfOrNull { castFrom(it, title) }
+        for (server in inOrder()) {
+            when (val res = castFrom(server, title)) {
+                is CastResult.Ok -> return res.cast
+                CastResult.RateLimited -> return null
+                CastResult.Failed -> continue
+            }
+        }
+        return null
     }
 
     /** Identifies actors in [jpeg] captured at [second]. Only call on explicit user action. */
@@ -136,21 +149,37 @@ internal class XRayApiClient(
     ): XRayApiLook? {
         if (servers.isEmpty() || jpeg.isEmpty() || !title.hasExternalId) return null
         for (server in inOrder(cast.server)) {
-            var known = if (server == cast.server) cast else castFrom(server, title) ?: continue
+            var known = if (server == cast.server) {
+                cast
+            } else {
+                when (val res = castFrom(server, title)) {
+                    is CastResult.Ok -> res.cast
+                    CastResult.RateLimited -> return null
+                    CastResult.Failed -> continue
+                }
+            }
             var answer = lookAt(known, jpeg, second, title) ?: continue
             if (answer.first == 404) {
                 // Server evicted the title token (e.g. after restart): re-register cast once.
-                known = castFrom(server, title) ?: continue
+                known = when (val res = castFrom(server, title)) {
+                    is CastResult.Ok -> res.cast
+                    CastResult.RateLimited -> return null
+                    CastResult.Failed -> continue
+                }
                 answer = lookAt(known, jpeg, second, title) ?: continue
             }
             if (answer.first != 200) return null
-            val told = runCatching { json.decodeFromString<LookAnswer>(answer.second) }.getOrNull() ?: return null
+            val told = runCatching { json.decodeFromString<LookAnswer>(answer.second) }.getOrNull()
+            if (told == null) {
+                coolDown(server)
+                continue
+            }
             return XRayApiLook(known, told.people, told.faces, told.more)
         }
         return null
     }
 
-    private suspend fun castFrom(server: String, title: XRayApiTitle): XRayApiCast? {
+    private suspend fun castFrom(server: String, title: XRayApiTitle): CastResult {
         val body = buildJsonObject {
             putJsonObject("ids") {
                 title.imdb?.takeIf { it.isNotBlank() }?.let { put("Imdb", it) }
@@ -162,25 +191,31 @@ internal class XRayApiClient(
             }
             put("length", title.lengthSeconds)
         }
-        val (status, text) = post(server, "/cast", body) ?: return null
-        if (status != 200) return null
-        val told = runCatching { json.decodeFromString<CastAnswer>(text) }.getOrNull() ?: return null
-        if (told.title.isBlank()) return null
+        val (status, text) = post(server, "/cast", body) ?: return CastResult.Failed
+        if (status == 429) return CastResult.RateLimited
+        if (status != 200) return CastResult.Failed
+        val told = runCatching { json.decodeFromString<CastAnswer>(text) }.getOrNull()
+        if (told == null || told.title.isBlank()) {
+            coolDown(server)
+            return CastResult.Failed
+        }
         val spots = told.spots.mapNotNull { entry ->
             if (entry.size < 3) return@mapNotNull null
-            val at = entry[1].jsonPrimitive.doubleOrNull ?: return@mapNotNull null
+            val at = runCatching { entry[1].jsonPrimitive.doubleOrNull }.getOrNull() ?: return@mapNotNull null
             val names = runCatching {
                 entry[2].jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }
             }.getOrNull().orEmpty()
             if (names.isEmpty()) null else at to names
         }
-        return XRayApiCast(
-            server = server,
-            title = told.title,
-            people = told.people,
-            spots = spots,
-            tmdb = told.tmdb,
-            voices = told.voices,
+        return CastResult.Ok(
+            XRayApiCast(
+                server = server,
+                title = told.title,
+                people = told.people,
+                spots = spots,
+                tmdb = told.tmdb,
+                voices = told.voices,
+            ),
         )
     }
 
@@ -212,18 +247,22 @@ internal class XRayApiClient(
         if (result != null && result.first in HANDLED_HTTP_STATUSES) {
             return result
         }
+        coolDown(server)
+        return null
+    }
+
+    private suspend fun coolDown(server: String) {
         cooldownMutex.withLock {
             restsUntil[server] = now() + SERVER_COOLDOWN_MS
         }
-        return null
     }
 
     private suspend fun inOrder(first: String? = null): List<String> {
         val currentMs = now()
-        val cooledDown = cooldownMutex.withLock {
-            servers.associateWith { (restsUntil[it] ?: 0L) > currentMs }
+        val healthy = cooldownMutex.withLock {
+            servers.filter { (restsUntil[it] ?: 0L) <= currentMs }
         }
-        return servers.sortedWith(compareBy({ cooledDown[it] == true }, { it != first }))
+        return healthy.sortedBy { it != first }
     }
 
     companion object {

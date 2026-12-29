@@ -703,9 +703,12 @@ object PlayerSettingsRepository {
         } else {
             DesktopPauseOverlayXRayMode.Local
         }
-        if (desktopPauseOverlayXRayMode != DesktopPauseOverlayXRayMode.Off) {
-            desktopPauseOverlayLastActiveXRayMode = desktopPauseOverlayXRayMode
-        }
+        desktopPauseOverlayLastActiveXRayMode =
+            if (desktopPauseOverlayXRayMode != DesktopPauseOverlayXRayMode.Off) {
+                desktopPauseOverlayXRayMode
+            } else {
+                DesktopPauseOverlayXRayMode.Local
+            }
         desktopPlaybackSpeedFineIncrementsEnabled =
             PlayerSettingsStorage.loadDesktopPlaybackSpeedFineIncrementsEnabled() ?: false
         // Before zones had a choice of input they were a wheel-only switch; an old "on" reads as Wheel.

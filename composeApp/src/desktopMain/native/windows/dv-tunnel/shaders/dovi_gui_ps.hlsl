@@ -100,8 +100,8 @@ float4 CursorSample(int x, int y)
 // xyz: Y, Cb, Cr codes; w: alpha.
 float4 GuiSample(int x, int y)
 {
-  float4 s = (gGuiW > 0 && gGuiH > 0)
-      ? gGui.Load(int3(clamp(x, 0, (int)gGuiW - 1), clamp(y, 0, (int)gGuiH - 1), 0))
+  float4 s = (x >= 0 && y >= 0 && x < (int)gGuiW && y < (int)gGuiH)
+      ? gGui.Load(int3(x, y, 0))
       : float4(0, 0, 0, 0);
   float4 cur = CursorSample(x, y);
   if (cur.a > 0)

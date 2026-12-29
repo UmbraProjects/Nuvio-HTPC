@@ -451,6 +451,7 @@ struct DvTunnelRuntime {
     }
 
     HMODULE module = nullptr;
+    std::atomic<bool> loaded{false};
     bool attempted = false;
     SetLogCbFn setLogCb = nullptr;
     SetCandidateCbFn setCandidateCb = nullptr;
@@ -535,7 +536,12 @@ struct DvTunnelRuntime {
         beginCaptureFn = reinterpret_cast<BeginCaptureFn>(GetProcAddress(module, "nuvio_dv_begin_frame_capture"));
         takeCaptureFn = reinterpret_cast<TakeCaptureFn>(GetProcAddress(module, "nuvio_dv_take_frame_capture"));
         if (setLogCb) setLogCb(&dvLogBridge);
+        loaded.store(true, std::memory_order_release);
         return true;
+    }
+
+    bool isLoaded() const {
+        return loaded.load(std::memory_order_acquire);
     }
 
     static void setCandidateCallback(CandidateFn cb) {
@@ -550,7 +556,7 @@ struct DvTunnelRuntime {
 
     static bool isEnabled() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isEnabledFn && rt.isEnabledFn() != 0;
+        return rt.isLoaded() && rt.isEnabledFn && rt.isEnabledFn() != 0;
     }
 
     static void setHudVisible(bool visible) {
@@ -603,12 +609,12 @@ struct DvTunnelRuntime {
 
     static bool isHandoffPending() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isHandoffPendingFn && rt.isHandoffPendingFn() != 0;
+        return rt.isLoaded() && rt.isHandoffPendingFn && rt.isHandoffPendingFn() != 0;
     }
 
     static void restorePendingPreEnter() {
         auto &rt = instance();
-        if (rt.ensureLoaded() && rt.restorePendingPreEnterFn) rt.restorePendingPreEnterFn();
+        if (rt.isLoaded() && rt.restorePendingPreEnterFn) rt.restorePendingPreEnterFn();
     }
 
     static void cleanupLeftover(HWND hwnd) {
@@ -623,32 +629,32 @@ struct DvTunnelRuntime {
 
     static bool isActive() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isActiveFn && rt.isActiveFn() != 0;
+        return rt.isLoaded() && rt.isActiveFn && rt.isActiveFn() != 0;
     }
 
     static bool isCandidate() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isCandidateFn && rt.isCandidateFn() != 0;
+        return rt.isLoaded() && rt.isCandidateFn && rt.isCandidateFn() != 0;
     }
 
     static bool isEntering() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isEnteringFn && rt.isEnteringFn() != 0;
+        return rt.isLoaded() && rt.isEnteringFn && rt.isEnteringFn() != 0;
     }
 
     static bool isVoReinitPending() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.isVoReinitPendingFn && rt.isVoReinitPendingFn() != 0;
+        return rt.isLoaded() && rt.isVoReinitPendingFn && rt.isVoReinitPendingFn() != 0;
     }
 
     static bool consumeVoReinitRequest() {
         auto &rt = instance();
-        return rt.ensureLoaded() && rt.consumeVoReinitRequestFn && rt.consumeVoReinitRequestFn() != 0;
+        return rt.isLoaded() && rt.consumeVoReinitRequestFn && rt.consumeVoReinitRequestFn() != 0;
     }
 
     static uint32_t enterGeneration() {
         auto &rt = instance();
-        return (rt.ensureLoaded() && rt.enterGenerationFn) ? rt.enterGenerationFn() : 0;
+        return (rt.isLoaded() && rt.enterGenerationFn) ? rt.enterGenerationFn() : 0;
     }
 
     static std::string statusJson() {
@@ -5651,6 +5657,7 @@ private:
     bool dvModeSwitchPausedMpv = false;
     bool dvStartupSwitchArmed = false;
     bool dvPrePreparedForStream = false;
+    std::atomic<int64_t> dvFileLoadedAtMs{0};
     bool dvExpectsCompositionWebView = false;
     std::chrono::steady_clock::time_point dvStartupSwitchArmedAt{};
     std::atomic<bool> dvVoReinitInFlight{false};
@@ -6235,17 +6242,25 @@ private:
         webViewHiddenForDv = false;
         dvModeSwitchActive = false;
         dvModeSwitchPausedMpv = false;
+        const bool hadPrePrepare = dvPrePreparedForStream;
         dvStartupSwitchArmed = false;
         dvPrePreparedForStream = false;
+        dvFileLoadedAtMs.store(0, std::memory_order_release);
         dvVoReinitInFlight.store(false);
         stopDvHudWgcCapture(false);
         if (dvTunnelEnabled) {
+            const bool handoffPending = DvTunnelRuntime::isHandoffPending();
             setActiveDvCandidateOwner(false);
             DvTunnelRuntime::setCandidateCallback(nullptr);
             DvTunnelRuntime::setHudSharedTexture(nullptr, false, 0, 0, false);
             DvTunnelRuntime::setHudVisible(true);
-            DvTunnelRuntime::setEnabled(false);
-            DvTunnelRuntime::setFixedRefreshProfile(false);
+            if (!handoffPending) {
+                if (hadPrePrepare) {
+                    DvTunnelRuntime::restorePendingPreEnter();
+                }
+                DvTunnelRuntime::setEnabled(false);
+                DvTunnelRuntime::setFixedRefreshProfile(false);
+            }
         }
         if (webView && messageToken.value != 0) {
             nuvioBridgeLog("cleanup remove web message handler");
@@ -6358,7 +6373,7 @@ private:
         if (dvCompositor && dvDesktopTarget && dvHudVisual) return true;
 
         using CreateDqcFn = HRESULT (WINAPI *)(DispatcherQueueOptions, PDISPATCHERQUEUECONTROLLER *);
-        HMODULE coreMsg = LoadLibraryW(L"CoreMessaging.dll");
+        static HMODULE coreMsg = LoadLibraryW(L"CoreMessaging.dll");
         auto createDqc = coreMsg ? reinterpret_cast<CreateDqcFn>(GetProcAddress(coreMsg, "CreateDispatcherQueueController")) : nullptr;
         if (!createDqc) {
             nuvioBridgeLog("dv hud composition: CoreMessaging.dll CreateDispatcherQueueController unavailable");
@@ -6674,7 +6689,7 @@ private:
             UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
         using CreateWinRtD3dFn = HRESULT (WINAPI *)(IDXGIDevice *, IInspectable **);
 
-        HMODULE d3d11Mod = LoadLibraryW(L"d3d11.dll");
+        static HMODULE d3d11Mod = LoadLibraryW(L"d3d11.dll");
         auto createD3d = d3d11Mod ? reinterpret_cast<D3D11CreateDeviceFn>(GetProcAddress(d3d11Mod, "D3D11CreateDevice")) : nullptr;
         auto createWinRtD3d = d3d11Mod ? reinterpret_cast<CreateWinRtD3dFn>(GetProcAddress(d3d11Mod, "CreateDirect3D11DeviceFromDXGIDevice")) : nullptr;
         if (!createD3d || !createWinRtD3d) {
@@ -8067,11 +8082,25 @@ private:
             dvStartupSwitchArmed = false;
             dvPrePreparedForStream = false;
         } else if (dvStartupSwitchArmed && !isCandEarly && !isEnteringEarly &&
-                   !DvTunnelRuntime::isVoReinitPending() && !dvCompositionUpgradeInFlight.load() &&
-                   (std::chrono::steady_clock::now() - dvStartupSwitchArmedAt) >
-                       (dvPrePreparedForStream ? std::chrono::seconds(10) : std::chrono::seconds(4))) {
-            dvStartupSwitchArmed = false;
-            dvPrePreparedForStream = false;
+                   !DvTunnelRuntime::isVoReinitPending() && !dvCompositionUpgradeInFlight.load()) {
+            const auto nowSteady = std::chrono::steady_clock::now();
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                nowSteady.time_since_epoch()).count();
+            const int64_t loadedAtMs = dvFileLoadedAtMs.load(std::memory_order_acquire);
+            const bool timedOutAfterLoad = loadedAtMs > 0 && (nowMs - loadedAtMs) > 2500;
+            const bool timedOutOverall = (nowSteady - dvStartupSwitchArmedAt) >
+                (dvPrePreparedForStream ? std::chrono::seconds(10) : std::chrono::seconds(4));
+            if (timedOutAfterLoad || timedOutOverall) {
+                const bool hadPrePrepare = dvPrePreparedForStream;
+                dvStartupSwitchArmed = false;
+                dvPrePreparedForStream = false;
+                if (hadPrePrepare) {
+                    nuvioBridgeLog(timedOutAfterLoad
+                        ? "dv tunnel: non-DV/non-D3D11 stream loaded after pre-VO prepare; restoring display state"
+                        : "dv tunnel: startup pre-VO prepare timed out without DV frame; restoring display state");
+                    DvTunnelRuntime::restorePendingPreEnter();
+                }
+            }
         }
         const bool isDvSwitching =
             isEnteringEarly ||
@@ -9284,6 +9313,10 @@ private:
             if (event->event_id == MPV_EVENT_AUDIO_RECONFIG) nuvioBridgeLog("audio reconfigured");
             if (event->event_id == MPV_EVENT_FILE_LOADED) {
                 startupMetricsDue = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                dvFileLoadedAtMs.store(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count(),
+                    std::memory_order_release);
                 nuvioBridgeLog("file loaded");
                 onAutoCropFileLoaded();
                 fileLoadedForCurrentSource = true;
@@ -12828,6 +12861,10 @@ Java_com_nuvio_app_features_player_desktop_NativePlayerBridge_setDisplayRefreshR
     std::lock_guard<std::mutex> lock(gRefreshSwitchMutex);
     if (hz <= 0) {
         if (gRefreshSwitchedDevice.empty()) return JNI_TRUE;
+        if (DvTunnelRuntime::isActive() || DvTunnelRuntime::isEntering()) {
+            nuvioMpvLogAppend("[nuvio-bridge] display refresh restore skipped: TV-led Dolby Vision owns display timing\n");
+            return JNI_FALSE;
+        }
         const LONG restored = ChangeDisplaySettingsExW(gRefreshSwitchedDevice.c_str(), nullptr, nullptr, 0, nullptr);
         nuvioMpvLogAppend("[nuvio-bridge] display refresh restored: " + std::to_string(restored) + "\n");
         gRefreshSwitchedDevice.clear();

@@ -20,6 +20,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.io.path.exists
 import kotlin.io.path.inputStream
@@ -39,6 +41,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -121,7 +125,14 @@ internal actual object PlayerXRayRecognizer {
         //    crop landmark refinement, adaptive low-light dual exposure, and tilted-head fallback).
         //    If there are no visible faces, skip portrait network work.
         val frameFaceViews = withContext(inferenceDispatcher) {
-            extractPausedFrameFaceViews(frame.rgba, frame.width, frame.height, maxFaces = MaxFrameFaces)
+            val ctx = currentCoroutineContext()
+            extractPausedFrameFaceViews(
+                rgba = frame.rgba,
+                width = frame.width,
+                height = frame.height,
+                maxFaces = MaxFrameFaces,
+                checkCancelled = { ctx.ensureActive() },
+            )
         }
         if (frameFaceViews.isEmpty()) {
             xrayLog.d { "No faces detected in ${frame.width}x${frame.height} paused frame" }
@@ -247,7 +258,9 @@ internal actual object PlayerXRayRecognizer {
         width: Int,
         height: Int,
         maxFaces: Int = MaxFrameFaces,
+        checkCancelled: () -> Unit = {},
     ): List<Pair<DetectedFace, List<FloatArray>>> {
+        checkCancelled()
         val frameLuma = meanLuma(rgba, width, height)
         val isDarkFrame = frameLuma < DarkFrameLumaThreshold
         var liftedCache: ByteArray? = null
@@ -256,11 +269,14 @@ internal actual object PlayerXRayRecognizer {
         // Pass 1: upright raw frame (with horizontal 2-tile pass on wide HD/1080p frames so small
         // wide-shot faces get ~2x detector resolution), plus gamma-lifted pass when dark or empty.
         val rawFaces = detectFacesWideAware(rgba, width, height, maxFaces, PausedFrameScoreThreshold)
+        checkCancelled()
         var sourceRgba = rgba
         var uprightFaces = rawFaces
         if (isDarkFrame || rawFaces.isEmpty()) {
             val liftedRgba = lifted()
+            checkCancelled()
             val liftedFaces = detectFacesWideAware(liftedRgba, width, height, maxFaces, PausedFrameScoreThreshold)
+            checkCancelled()
             if (liftedFaces.size > rawFaces.size ||
                 (liftedFaces.isNotEmpty() && isDarkFrame &&
                     (rawFaces.isEmpty() || liftedFaces.maxOf { it.score } >= rawFaces.maxOf { it.score } - 0.05f))
@@ -287,7 +303,9 @@ internal actual object PlayerXRayRecognizer {
                 var bestRotFaces: List<DetectedFace> = emptyList()
                 var bestRotScore = primary.score + 0.08f
                 for (angle in angles) {
+                    checkCancelled()
                     val rotated = rotateRgbaBilinear(sourceRgba, width, height, angle)
+                    checkCancelled()
                     val rotFaces = XRayModels.detectFaces(rotated, width, height, maxFaces, PausedFrameScoreThreshold)
                     val topScore = rotFaces.maxOfOrNull { it.score } ?: 0f
                     if (topScore > bestRotScore) {
@@ -297,6 +315,7 @@ internal actual object PlayerXRayRecognizer {
                     }
                 }
                 if (bestRotRgba != null && bestRotFaces.isNotEmpty()) {
+                    checkCancelled()
                     val refinedRot = bestRotFaces.map { refineFaceLandmarks(bestRotRgba, width, height, it) }
                     val rotEmbs = XRayModels.embedDetectedFaces(bestRotRgba, width, height, refinedRot)
                     if (rotEmbs.isNotEmpty()) return rotEmbs.map { (f, e) -> f to listOf(e) }
@@ -307,6 +326,7 @@ internal actual object PlayerXRayRecognizer {
             // and embed shadowed faces with both raw and gamma-lifted exposures.
             val results = ArrayList<Pair<DetectedFace, List<FloatArray>>>(uprightFaces.size)
             for (rawFace in uprightFaces) {
+                checkCancelled()
                 val face = refineFaceLandmarks(sourceRgba, width, height, rawFace)
                 val views = ArrayList<FloatArray>(2)
                 val primaryEmb = XRayModels.embedDetectedFaces(sourceRgba, width, height, listOf(face))
@@ -314,6 +334,7 @@ internal actual object PlayerXRayRecognizer {
                 if (primaryEmb != null) views += primaryEmb
 
                 if (sourceRgba === rgba && boxMeanLuma(rgba, width, height, face) < DarkFaceLumaThreshold) {
+                    checkCancelled()
                     val liftedSource = lifted()
                     val liftedFace = refineFaceLandmarks(liftedSource, width, height, face)
                     val liftedEmb = XRayModels.embedDetectedFaces(liftedSource, width, height, listOf(liftedFace))
@@ -328,9 +349,12 @@ internal actual object PlayerXRayRecognizer {
         // Pass 2b: tilted-head fallback when upright passes found zero faces (e.g. lying in bed).
         val fallbackBase = if (isDarkFrame) lifted() else rgba
         for (deg in TiltedFallbackAnglesDeg) {
+            checkCancelled()
             val rotated = rotateRgbaBilinear(fallbackBase, width, height, deg)
+            checkCancelled()
             val rotFaces = XRayModels.detectFaces(rotated, width, height, maxFaces, PausedFrameScoreThreshold)
             if (rotFaces.isNotEmpty()) {
+                checkCancelled()
                 val refined = rotFaces.map { refineFaceLandmarks(rotated, width, height, it) }
                 val embs = XRayModels.embedDetectedFaces(rotated, width, height, refined)
                 if (embs.isNotEmpty()) return embs.map { (f, e) -> f to listOf(e) }
@@ -338,11 +362,15 @@ internal actual object PlayerXRayRecognizer {
         }
         // If frame wasn't globally dark, try lifted + tilted once (e.g. dark tilted face on bright wall).
         if (!isDarkFrame) {
+            checkCancelled()
             val liftedRgba = lifted()
             for (deg in TiltedFallbackAnglesDeg) {
+                checkCancelled()
                 val rotated = rotateRgbaBilinear(liftedRgba, width, height, deg)
+                checkCancelled()
                 val rotFaces = XRayModels.detectFaces(rotated, width, height, maxFaces, PausedFrameScoreThreshold)
                 if (rotFaces.isNotEmpty()) {
+                    checkCancelled()
                     val refined = rotFaces.map { refineFaceLandmarks(rotated, width, height, it) }
                     val embs = XRayModels.embedDetectedFaces(rotated, width, height, refined)
                     if (embs.isNotEmpty()) return embs.map { (f, e) -> f to listOf(e) }
@@ -625,7 +653,11 @@ internal actual object PlayerXRayRecognizer {
         try {
             val w = skiaImage.width
             val h = skiaImage.height
-            if (w <= 0 || h <= 0) return null
+            if (w <= 0 || h <= 0 || w > MaxPortraitDimension || h > MaxPortraitDimension ||
+                w.toLong() * h.toLong() > MaxPortraitPixels
+            ) {
+                return null
+            }
             val info = ImageInfo(w, h, ColorType.RGBA_8888, ColorAlphaType.UNPREMUL)
             if (!bitmap.allocPixels(info)) return null
             if (!skiaImage.readPixels(bitmap)) return null
@@ -639,6 +671,9 @@ internal actual object PlayerXRayRecognizer {
             runCatching { skiaImage.close() }
         }
     }
+
+    private const val MaxPortraitDimension = 4096
+    private const val MaxPortraitPixels = 12_000_000L
 
     private fun downloadImageBytes(url: String): ByteArray? = runCatching {
         val connection = (URI.create(url).toURL().openConnection() as HttpURLConnection).apply {
@@ -1157,13 +1192,64 @@ internal fun portraitIdentityKey(url: String): String {
     return clean.lowercase()
 }
 
-private object XRayPersonPhotosDiskCache {
-    private val directory: Path by lazy {
+private object XRayDiskCacheSupport {
+    private const val MaxFiles = 2000
+    private const val PruneTargetFiles = 1600
+    private const val PruneCheckInterval = 64
+    private val writesSincePrune = AtomicInteger(0)
+    private val pruneLock = Any()
+
+    val directory: Path by lazy {
         DesktopStorage.rootDir.resolve("cache").resolve("xray-faces").also { Files.createDirectories(it) }
     }
 
+    fun atomicWrite(target: Path, writePayload: (Path) -> Unit) {
+        val partial = directory.resolve("${target.fileName}.${UUID.randomUUID()}.part")
+        try {
+            writePayload(partial)
+            try {
+                Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+            if (writesSincePrune.incrementAndGet() >= PruneCheckInterval) {
+                writesSincePrune.set(0)
+                pruneIfNeeded()
+            }
+        } catch (_: Exception) {
+            runCatching { Files.deleteIfExists(partial) }
+        }
+    }
+
+    private fun pruneIfNeeded() {
+        synchronized(pruneLock) {
+            runCatching {
+                val entries = Files.list(directory).use { stream ->
+                    stream.filter { Files.isRegularFile(it) }.toList()
+                }
+                val staleParts = entries.filter { it.fileName.toString().endsWith(".part") }
+                val nowMs = System.currentTimeMillis()
+                for (part in staleParts) {
+                    val ageMs = nowMs - runCatching { Files.getLastModifiedTime(part).toMillis() }.getOrDefault(nowMs)
+                    if (ageMs > 60_000L) runCatching { Files.deleteIfExists(part) }
+                }
+                val cacheFiles = entries.filter { !it.fileName.toString().endsWith(".part") }
+                if (cacheFiles.size <= MaxFiles) return
+                val ordered = cacheFiles.sortedBy {
+                    runCatching { Files.getLastModifiedTime(it).toMillis() }.getOrDefault(0L)
+                }
+                val toDelete = ordered.size - PruneTargetFiles
+                for (i in 0 until toDelete.coerceAtLeast(0)) {
+                    runCatching { Files.deleteIfExists(ordered[i]) }
+                }
+            }
+        }
+    }
+}
+
+private object XRayPersonPhotosDiskCache {
     fun read(personId: Int): List<String>? = runCatching {
-        val file = directory.resolve("person_$personId.txt")
+        val file = XRayDiskCacheSupport.directory.resolve("person_$personId.txt")
         if (!file.exists()) return null
         val text = Files.readString(file)
         if (text == "-") return emptyList()
@@ -1171,12 +1257,10 @@ private object XRayPersonPhotosDiskCache {
     }.getOrNull()
 
     fun write(personId: Int, urls: List<String>) {
-        runCatching {
-            val target = directory.resolve("person_$personId.txt")
-            val partial = directory.resolve("person_$personId.txt.part")
-            val payload = if (urls.isEmpty()) "-" else urls.joinToString("\n")
+        val target = XRayDiskCacheSupport.directory.resolve("person_$personId.txt")
+        val payload = if (urls.isEmpty()) "-" else urls.joinToString("\n")
+        XRayDiskCacheSupport.atomicWrite(target) { partial ->
             Files.writeString(partial, payload)
-            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
     }
 }
@@ -1190,12 +1274,8 @@ private object XRayEmbeddingDiskCache {
 
     data class Entry(val embedding: FloatArray?)
 
-    private val directory: Path by lazy {
-        DesktopStorage.rootDir.resolve("cache").resolve("xray-faces").also { Files.createDirectories(it) }
-    }
-
     fun read(url: String): Entry? = runCatching {
-        val file = directory.resolve(fileName(url))
+        val file = XRayDiskCacheSupport.directory.resolve(fileName(url))
         if (!file.exists()) return null
         DataInputStream(file.inputStream().buffered()).use { input ->
             if (input.readInt() != Version) return null
@@ -1209,9 +1289,8 @@ private object XRayEmbeddingDiskCache {
     }.getOrNull()
 
     fun write(url: String, embedding: FloatArray?) {
-        runCatching {
-            val target = directory.resolve(fileName(url))
-            val partial = directory.resolve("${fileName(url)}.part")
+        val target = XRayDiskCacheSupport.directory.resolve(fileName(url))
+        XRayDiskCacheSupport.atomicWrite(target) { partial ->
             DataOutputStream(partial.outputStream().buffered()).use { out ->
                 out.writeInt(Version)
                 if (embedding == null) {
@@ -1222,7 +1301,6 @@ private object XRayEmbeddingDiskCache {
                     for (v in embedding) out.writeFloat(v)
                 }
             }
-            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
     }
 

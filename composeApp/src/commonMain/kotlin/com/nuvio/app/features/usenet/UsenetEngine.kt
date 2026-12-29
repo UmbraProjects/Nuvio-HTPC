@@ -737,14 +737,34 @@ enum class UsenetCheck {
     UNKNOWN,
 }
 
-private val obfuscatedStemPattern = Regex("^[A-Za-z0-9]{12,}$")
-private val nonObfuscatedTagPattern = Regex("(2160p|1080p|720p|480p|s\\d{1,2}e\\d{1,2})", RegexOption.IGNORE_CASE)
+private val knownVideoExtensions = setOf(
+    "mkv", "mp4", "m4v", "ts", "m2ts", "avi", "webm", "mov", "wmv", "mpg", "mpeg", "iso",
+)
+private val uuidStemPattern = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+private val pureNumericStemPattern = Regex("^\\d{10,}$")
+private val pureHexStemPattern = Regex("^[0-9a-fA-F_-]+$")
+private val singleTokenAlnumPattern = Regex("^[A-Za-z0-9]{12,}$")
+private val segmentedHashPattern = Regex("^[A-Za-z0-9]+([_-][A-Za-z0-9]+)+$")
+private val trailingDigitsWordPattern = Regex("^[A-Za-z]+\\d{1,4}$")
+private val delimitedMediaTagPattern = Regex(
+    "(?:^|[._\\-\\s])(2160p|1080p|720p|480p|s\\d{1,2}e\\d{1,2})(?:$|[._\\-\\s])",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun extractKnownVideoExtension(filename: String): String? {
+    val base = filename.substringAfterLast('/').substringAfterLast('\\')
+    val dot = base.lastIndexOf('.')
+    if (dot <= 0 || dot >= base.lastIndex) return null
+    val ext = base.substring(dot + 1).lowercase()
+    return ext.takeIf { it in knownVideoExtensions }
+}
 
 /**
  * Picks the filename to carry on a resolved Usenet stream. Season packs need the engine's chosen
- * member filename (so the episode is identified), but obfuscated single-token hashes like
+ * member filename (so the episode is identified), but obfuscated single-token/UUID/hex hashes like
  * `uO0oEHbWT6Vsr7Pw6Wku0.mkv` would erase the release name's DV/HDR/codec metadata if they
- * overwrote [releaseFilename].
+ * overwrote [releaseFilename]. Preserves [engineFilename]'s real container extension when
+ * [releaseFilename] is a bare release title (needed by downloads / Library PVR).
  */
 internal fun preferredUsenetPlaybackFilename(
     engineFilename: String?,
@@ -754,15 +774,43 @@ internal fun preferredUsenetPlaybackFilename(
     val cleanRelease = releaseFilename?.trim()?.takeIf { it.isNotEmpty() }
     if (cleanEngine == null) return cleanRelease
     if (cleanRelease == null) return cleanEngine
-    return if (isLikelyObfuscatedMediaFilename(cleanEngine)) cleanRelease else cleanEngine
+    if (!isLikelyObfuscatedMediaFilename(cleanEngine)) return cleanEngine
+    val engineExt = extractKnownVideoExtension(cleanEngine)
+    val releaseHasExt = extractKnownVideoExtension(cleanRelease) != null
+    return if (engineExt != null && !releaseHasExt) "$cleanRelease.$engineExt" else cleanRelease
 }
 
 internal fun isLikelyObfuscatedMediaFilename(filename: String): Boolean {
     val base = filename.substringAfterLast('/').substringAfterLast('\\')
     val stem = base.substringBeforeLast('.', missingDelimiterValue = base)
-    if (!obfuscatedStemPattern.matches(stem)) return false
-    if (nonObfuscatedTagPattern.containsMatchIn(stem)) return false
-    val hasLetter = stem.any { it.isLetter() }
-    val hasDigit = stem.any { it.isDigit() }
-    return hasLetter && hasDigit
+    if (stem.isEmpty()) return false
+    if (uuidStemPattern.matches(stem)) return true
+    if (pureNumericStemPattern.matches(stem)) return true
+    if (delimitedMediaTagPattern.containsMatchIn(stem)) return false
+
+    val hexDigits = stem.count { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    if (pureHexStemPattern.matches(stem) && hexDigits >= 16) return true
+
+    val isSingleToken = singleTokenAlnumPattern.matches(stem)
+    val isSegmented = !isSingleToken && segmentedHashPattern.matches(stem)
+    if (!isSingleToken && !isSegmented) return false
+
+    // Protect CamelCase movie/episode names like `BladeRunner2049`, `GameOfThrones01`, `ShowTitleEp03`
+    // where digits appear only as a single short trailing number.
+    if (isSingleToken && trailingDigitsWordPattern.matches(stem)) return false
+
+    val compact = stem.filter { it.isLetterOrDigit() }
+    if (compact.length < 12) return false
+    val hasLetter = compact.any { it.isLetter() }
+    val hasDigit = compact.any { it.isDigit() }
+    if (!hasLetter || !hasDigit) return false
+
+    // Count letter<->digit transitions; random base62/hash tokens mix letters and digits repeatedly.
+    var typeTransitions = 0
+    for (i in 1 until compact.length) {
+        if (compact[i].isDigit() != compact[i - 1].isDigit()) typeTransitions++
+    }
+    if (typeTransitions >= 3) return true
+    // Also catch long single-token alnum hashes (>= 16 chars) with >= 2 transitions or interleaved digits.
+    return isSingleToken && compact.length >= 16 && typeTransitions >= 2
 }

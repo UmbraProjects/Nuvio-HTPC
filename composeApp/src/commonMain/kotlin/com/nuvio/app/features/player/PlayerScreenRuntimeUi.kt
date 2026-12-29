@@ -526,8 +526,8 @@ internal fun PlayerScreenRuntime.RenderPlayerRuntimeUi() {
                 val baseTitleCast = if (playerMetaCast.isNotEmpty()) playerMetaCast else fallbackApiCast
                 val candidates = mergeXRayCastCandidates(
                     titleCast = baseTitleCast,
-                    episodeCast = playerEpisodeCast,
-                    episodeGuestStars = playerEpisodeGuestStars + xrayOnlineExtraCast,
+                    episodeCast = xrayOnlineExtraCast + playerEpisodeCast,
+                    episodeGuestStars = playerEpisodeGuestStars,
                     maxCandidates = maxOf(28, 28 + xrayOnlineExtraCast.size),
                 )
                 buildPauseOverlayCastItems(
@@ -1857,7 +1857,16 @@ private fun PlayerScreenRuntime.handlePlayerControlsEvent(type: String, value: D
         "togglePauseOverlay" -> PlayerSettingsRepository.setDesktopPauseOverlayEnabled(value != 0.0)
         "togglePauseOverlayXRay" -> PlayerSettingsRepository.setDesktopPauseOverlayXRayEnabled(value != 0.0)
         "scanPauseOverlayXRay" -> {
-            if (!playbackSnapshot.isPlaying &&
+            val onlineEligible = PlayerXRayRecognizer.isSupported &&
+                playerSettingsUiState.desktopPauseOverlayEnabled &&
+                resolveEffectiveXRayMode(playerSettingsUiState.desktopPauseOverlayXRayMode) ==
+                DesktopPauseOverlayXRayMode.Online &&
+                !isIptvPlayback &&
+                !isYouTubeVideoPlayback &&
+                !isProviderDiagnosticVideoPlayback &&
+                errorMessage == null
+            if (onlineEligible &&
+                !playbackSnapshot.isPlaying &&
                 !playbackSnapshot.isLoading &&
                 !playbackSnapshot.isEnded &&
                 playbackSnapshot.durationMs > 0L

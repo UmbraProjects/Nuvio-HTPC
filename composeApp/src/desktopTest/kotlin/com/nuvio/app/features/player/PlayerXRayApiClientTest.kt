@@ -258,4 +258,95 @@ class PlayerXRayApiClientTest {
         assertEquals(0xFF.toByte(), jpeg[0])
         assertEquals(0xD8.toByte(), jpeg[1])
     }
+
+    @Test
+    fun malformedSpotsAnd200InvalidJsonHandleSafelyAndFailOver() = runBlocking {
+        var clockMs = 1_000L
+        val calledUrls = mutableListOf<String>()
+        val client = XRayApiClient(
+            servers = listOf("https://primary.test/api/k", "https://backup.test/api/k"),
+            now = { clockMs },
+            postRaw = { url, _ ->
+                calledUrls += url
+                when (url) {
+                    "https://primary.test/api/k/cast" -> 200 to """
+                        {
+                          "title": "p-tok",
+                          "people": [{"name": "Actor A"}],
+                          "spots": [
+                            [1320, {"bad": "object"}, ["Actor A"], 1],
+                            [1320, 42.0, ["Actor A"], 1]
+                          ]
+                        }
+                    """.trimIndent()
+                    "https://primary.test/api/k/look" -> 200 to "<html>proxy error</html>"
+                    "https://backup.test/api/k/cast" -> 200 to """{"title":"b-tok","people":[]}"""
+                    "https://backup.test/api/k/look" -> 200 to """{"people":[{"name":"Actor A","sure":true}],"faces":1,"more":false}"""
+                    else -> 500 to ""
+                }
+            },
+        )
+        val cast = assertNotNull(client.cast(sampleTitle))
+        assertEquals(listOf("Actor A"), cast.near(42.0).map { it.name })
+
+        // Primary returns 200 with invalid JSON -> cools down primary and fails over to backup.
+        val look = assertNotNull(client.look(sampleTitle, cast, byteArrayOf(1, 2, 3), 42.0))
+        assertEquals("https://backup.test/api/k", look.cast.server)
+        assertEquals(listOf("Actor A"), look.people.map { it.name })
+    }
+
+    @Test
+    fun cast429StopsWithoutHammeringBackupAndAllCooledDownSkipsRequests() = runBlocking {
+        var clockMs = 1_000L
+        val calledUrls = mutableListOf<String>()
+        val client429 = XRayApiClient(
+            servers = listOf("https://primary.test/api/k", "https://backup.test/api/k"),
+            now = { clockMs },
+            postRaw = { url, _ ->
+                calledUrls += url
+                429 to "rate limited"
+            },
+        )
+        assertNull(client429.cast(sampleTitle))
+        assertEquals(listOf("https://primary.test/api/k/cast"), calledUrls)
+
+        calledUrls.clear()
+        val client503 = XRayApiClient(
+            servers = listOf("https://primary.test/api/k", "https://backup.test/api/k"),
+            now = { clockMs },
+            postRaw = { url, _ ->
+                calledUrls += url
+                503 to "down"
+            },
+        )
+        assertNull(client503.cast(sampleTitle))
+        assertEquals(2, calledUrls.size)
+        calledUrls.clear()
+        // Both servers are in cooldown -> second call skips network completely.
+        clockMs += 5_000L
+        assertNull(client503.cast(sampleTitle))
+        assertTrue(calledUrls.isEmpty())
+    }
+
+    @Test
+    fun ensembleEpisodeDoesNotTruncateOnlineExtraCastMatches() {
+        val ensembleEpisodeCast = (1..30).map { idx ->
+            MetaPerson(name = "Regular $idx", role = "Role $idx", tmdbId = 100 + idx)
+        }
+        val extraActor = MetaPerson(name = "Guest Cameo", role = "Cameo", photo = "https://srv/cameo.jpg")
+        val candidates = mergeXRayCastCandidates(
+            titleCast = ensembleEpisodeCast,
+            episodeCast = listOf(extraActor) + ensembleEpisodeCast,
+            episodeGuestStars = emptyList(),
+            maxCandidates = maxOf(28, 28 + 1),
+        )
+        val items = buildPauseOverlayCastItems(
+            titleCast = ensembleEpisodeCast,
+            candidatePool = candidates,
+            sceneMatches = listOf(XRayCastMatch(key = xrayCastKey(extraActor), score = 1.0f)),
+            limit = 6,
+        )
+        assertEquals("Guest Cameo", items.first().name)
+        assertTrue(items.first().inScene)
+    }
 }
