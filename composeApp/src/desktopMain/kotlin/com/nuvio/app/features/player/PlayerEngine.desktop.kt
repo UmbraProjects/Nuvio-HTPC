@@ -853,6 +853,8 @@ private fun NativePlayerSurface(
                 streamTitle = playerControlsState.streamTitle,
                 streamFilename = playerControlsState.streamFilename,
                 streamSubtitle = playerControlsState.video.streamSubtitle,
+                isYouTubeVideo = playerControlsState.isYouTubeVideo || isYouTubeStreamUrl(sourceUrl),
+                sourceUrl = playbackUrl,
             )
             // TV-led DV bypasses d3d11vpp (RTX VSR / True HDR). Suppressing the init-time RTX
             // flags on DV-hinted streams also prevents a first-launch race before
@@ -1888,11 +1890,27 @@ internal fun parseDvTunnelPlaybackInfoLabel(statusJson: String): String? {
 private val dvStreamHintTokenRegex =
     Regex("(^|[^a-z0-9])(dv|dovi|dolby[ ._-]?vision)([^a-z0-9]|$)")
 
+internal fun isYouTubeStreamUrl(url: String?): Boolean {
+    val raw = url?.trim().orEmpty()
+    if (raw.isEmpty()) return false
+    val host = runCatching { java.net.URI(raw).host?.lowercase() }.getOrNull().orEmpty()
+    if (host.isEmpty()) return false
+    return host == "googlevideo.com" || host.endsWith(".googlevideo.com") ||
+        host == "youtube.com" || host.endsWith(".youtube.com") ||
+        host == "youtu.be" || host.endsWith(".youtu.be") ||
+        host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")
+}
+
 internal fun streamMetadataSuggestsDolbyVision(
     streamTitle: String?,
     streamFilename: String?,
     streamSubtitle: String? = null,
+    isYouTubeVideo: Boolean = false,
+    sourceUrl: String? = null,
 ): Boolean {
+    // YouTube only delivers HDR10/HLG (never Dolby Vision RPU), so "Dolby Vision Demo" titles
+    // must not trigger a pre-VO DV display mode switch.
+    if (isYouTubeVideo || isYouTubeStreamUrl(sourceUrl)) return false
     val combined = listOfNotNull(streamFilename, streamTitle, streamSubtitle)
         .filter { it.isNotBlank() }
         .joinToString(" ")

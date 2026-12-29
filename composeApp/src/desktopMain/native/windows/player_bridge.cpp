@@ -7124,15 +7124,41 @@ private:
         for (unsigned char ch : decoded) {
             lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
         }
+        // Inspect only the URL path (not CDN hostnames like `rr1---sn-dv-...googlevideo.com`)
+        // and never hint DV on YouTube hosts, which only stream HDR10/HLG.
+        size_t scanStart = 0;
+        const size_t schemeEnd = lower.find("://");
+        if (schemeEnd != std::string::npos) {
+            const size_t hostStart = schemeEnd + 3;
+            const size_t pathStart = lower.find('/', hostStart);
+            std::string host = (pathStart == std::string::npos)
+                ? lower.substr(hostStart)
+                : lower.substr(hostStart, pathStart - hostStart);
+            const size_t colon = host.find(':');
+            if (colon != std::string::npos) host.resize(colon);
+            auto hostIsOrSub = [&](const char *domain) -> bool {
+                const size_t dlen = std::strlen(domain);
+                if (host.size() < dlen) return false;
+                if (host.compare(host.size() - dlen, dlen, domain) != 0) return false;
+                return host.size() == dlen || host[host.size() - dlen - 1] == '.';
+            };
+            if (hostIsOrSub("googlevideo.com") || hostIsOrSub("youtube.com") ||
+                hostIsOrSub("youtu.be") || hostIsOrSub("youtube-nocookie.com")) {
+                return false;
+            }
+            if (pathStart == std::string::npos) return false;
+            scanStart = pathStart;
+        }
+        const std::string pathLower = (scanStart > 0) ? lower.substr(scanStart) : lower;
         auto isBoundary = [&](size_t idx) -> bool {
-            if (idx >= lower.size()) return true;
-            const unsigned char c = static_cast<unsigned char>(lower[idx]);
+            if (idx >= pathLower.size()) return true;
+            const unsigned char c = static_cast<unsigned char>(pathLower[idx]);
             return !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'));
         };
         auto hasToken = [&](const char *tok) -> bool {
             const size_t len = std::strlen(tok);
             size_t pos = 0;
-            while ((pos = lower.find(tok, pos)) != std::string::npos) {
+            while ((pos = pathLower.find(tok, pos)) != std::string::npos) {
                 const bool leftOk = (pos == 0) || isBoundary(pos - 1);
                 const bool rightOk = isBoundary(pos + len);
                 if (leftOk && rightOk) return true;

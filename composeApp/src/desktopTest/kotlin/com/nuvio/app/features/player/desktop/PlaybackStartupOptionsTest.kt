@@ -191,6 +191,21 @@ class PlaybackStartupOptionsTest {
                 streamSubtitle = "Midsommar (2019)\n2160p · Dolby Vision · HDR10+",
             ),
         )
+        // YouTube never streams Dolby Vision RPU; clickbait titles must not trigger pre-VO DV switch.
+        assertFalse(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "LG OLED 4K 60fps Dolby Vision HDR Demo",
+                streamFilename = null,
+                isYouTubeVideo = true,
+            ),
+        )
+        assertFalse(
+            com.nuvio.app.features.player.streamMetadataSuggestsDolbyVision(
+                streamTitle = "4K Dolby Vision Demo",
+                streamFilename = null,
+                sourceUrl = "https://rr1---sn-dv-1234.googlevideo.com/videoplayback?expire=123",
+            ),
+        )
     }
 
     @Test
