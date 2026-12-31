@@ -604,14 +604,19 @@ object WatchProgressRepository {
             loadFromDisk(profileId)
         }
 
-        if (shouldUseTraktProgress()) {
-            log.d { "Force refreshing Trakt watch progress for profile $profileId" }
-            runCatching { TraktProgressRepository.refreshNow() }
-                .onFailure { error ->
-                    if (error is CancellationException) throw error
-                    log.e(error) { "Failed to force refresh Trakt progress" }
-                }
-            publish()
+        if (activeContinueWatchingSource() != ContinueWatchingSource.LOCAL) {
+            log.d { "Force refreshing remote Continue Watching (${activeContinueWatchingSource()}) for profile $profileId" }
+            runCatching {
+                forceContinueWatchingSync(
+                    profileId = profileId,
+                    reimportProviderHistory = true,
+                    rereadHistoryInFull = true,
+                    forceArtworkRefresh = true,
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                log.e(error) { "Failed to force refresh remote Continue Watching" }
+            }
             return
         }
 

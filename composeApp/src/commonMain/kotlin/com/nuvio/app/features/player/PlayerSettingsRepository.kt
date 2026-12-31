@@ -257,6 +257,8 @@ data class PlayerSettingsUiState(
     val desktopLowVramMode: DesktopLowVramMode = DesktopLowVramMode.Auto,
     val desktopAnimeMode: DesktopAnimeMode = DesktopAnimeMode.Off,
     val desktopAnimeModeAutoEnabled: Boolean = false,
+    // Apply the persisted shader preset / custom GLSL chain to all videos, not only detected anime.
+    val desktopShadersAllContentEnabled: Boolean = false,
     // Opts Western cartoons back into anime detection — the behaviour before a bare "Animation"
     // genre stopped being enough on its own. Off by default; see [classifyAnimeContent].
     val desktopAnimeTreatAnimationAsAnime: Boolean = false,
@@ -452,6 +454,7 @@ object PlayerSettingsRepository {
     private var desktopLowVramMode = DesktopLowVramMode.Auto
     private var desktopAnimeMode = DesktopAnimeMode.Off
     private var desktopAnimeModeAutoEnabled = false
+    private var desktopShadersAllContentEnabled = false
     private var desktopAnimeTreatAnimationAsAnime = false
     private var desktopAnimeSkipUltraHdEnabled = true
     private var desktopAnimeSvpEnabled = false
@@ -622,6 +625,7 @@ object PlayerSettingsRepository {
         desktopLowVramMode = DesktopLowVramMode.Auto
         desktopAnimeMode = DesktopAnimeMode.Off
         desktopAnimeModeAutoEnabled = false
+        desktopShadersAllContentEnabled = false
         desktopAnimeTreatAnimationAsAnime = false
         desktopAnimeSkipUltraHdEnabled = true
         desktopAnimeSvpEnabled = false
@@ -952,6 +956,8 @@ object PlayerSettingsRepository {
                 ?: DesktopAnimeMode.Off
             desktopAnimeModeAutoEnabled = PlayerSettingsStorage.loadDesktopAnimeModeAutoEnabled() ?: false
         }
+        desktopShadersAllContentEnabled =
+            PlayerSettingsStorage.loadDesktopShadersAllContentEnabled() ?: false
         desktopAnimeTreatAnimationAsAnime =
             PlayerSettingsStorage.loadDesktopAnimeTreatAnimationAsAnime() ?: false
         desktopAnimeSkipUltraHdEnabled =
@@ -2114,6 +2120,7 @@ object PlayerSettingsRepository {
             desktopLowVramMode = desktopLowVramMode,
             desktopAnimeMode = desktopAnimeMode,
             desktopAnimeModeAutoEnabled = desktopAnimeModeAutoEnabled,
+            desktopShadersAllContentEnabled = desktopShadersAllContentEnabled,
             desktopAnimeTreatAnimationAsAnime = desktopAnimeTreatAnimationAsAnime,
             desktopAnimeSkipUltraHdEnabled = desktopAnimeSkipUltraHdEnabled,
             desktopAnimeSvpEnabled = desktopAnimeSvpEnabled,
@@ -2382,7 +2389,15 @@ object PlayerSettingsRepository {
     // Session-only anime state below: published through uiState but deliberately never persisted.
     // The desktop player clears it when the playback surface disposes.
 
-    fun setDesktopAnimeSessionOverride(override: DesktopAnimeSessionOverride) {
+    fun setDesktopShadersAllContentEnabled(enabled: Boolean) {
+        ensureLoaded()
+        if (desktopShadersAllContentEnabled == enabled) return
+        desktopShadersAllContentEnabled = enabled
+        publish()
+        PlayerSettingsStorage.saveDesktopShadersAllContentEnabled(enabled)
+    }
+
+    fun setDesktopAnimeSessionOverride(override: DesktopAnimeSessionOverride?) {
         ensureLoaded()
         if (desktopAnimeSessionOverride == override) return
         desktopAnimeSessionOverride = override
