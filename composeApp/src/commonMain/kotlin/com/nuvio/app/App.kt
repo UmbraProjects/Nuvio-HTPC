@@ -5909,10 +5909,15 @@ private fun MainAppContent(
                             // The engine's link lives with its session; an external player reads it
                             // as a local URL and the session is released when that player exits.
                             if (playerSettings.externalPlayerEnabled) {
-                                StreamsRepository.consumeAutoPlay()
                                 StreamsRepository.cancelLoading()
-                                openExternalPlayback(usenetLaunch)
-                                StreamsRepository.setOverlayVisible(false)
+                                coroutineScope.launch {
+                                    val launched = openExternalPlayback(usenetLaunch)
+                                    StreamsRepository.consumeAutoPlay()
+                                    StreamsRepository.setOverlayVisible(false)
+                                    if (launched && StreamPickerController.request.value?.launchId == request.launchId) {
+                                        StreamPickerController.close(clearStreams = false)
+                                    }
+                                }
                                 return@LaunchedEffect
                             }
                             StreamsRepository.clear()
@@ -5977,12 +5982,19 @@ private fun MainAppContent(
                             // Claim navigation BEFORE openExternalPlayback suspends (subtitle
                             // lookup + IO process launch); otherwise the autoplay effect below
                             // sees reuseHandled=true && reuseNavigated=false and launches a
-                            // second external player as soon as addon streams arrive.
+                            // second external player as soon as addon streams arrive. Launch in
+                            // the parent scope so closing the picker or clearing autoplay cannot
+                            // cancel the external launch mid-flight.
                             reuseNavigated = true
-                            StreamsRepository.consumeAutoPlay()
                             StreamsRepository.cancelLoading()
-                            openExternalPlayback(playerLaunch)
-                            StreamsRepository.setOverlayVisible(false)
+                            coroutineScope.launch {
+                                val launched = openExternalPlayback(playerLaunch)
+                                StreamsRepository.consumeAutoPlay()
+                                StreamsRepository.setOverlayVisible(false)
+                                if (launched && StreamPickerController.request.value?.launchId == request.launchId) {
+                                    StreamPickerController.close(clearStreams = false)
+                                }
+                            }
                             return@LaunchedEffect
                         }
                         StreamsRepository.clear()
@@ -6166,9 +6178,18 @@ private fun MainAppContent(
                             stream = stream,
                         )
                     if (playerSettings.externalPlayerEnabled) {
-                        StreamsRepository.consumeAutoPlay()
+                        // Launch in the parent scope: consumeAutoPlay() clears autoPlayStream (a
+                        // key of this LaunchedEffect) and closing the picker unmounts this session,
+                        // either of which would cancel a suspending openExternalPlayback() before
+                        // the external player starts.
                         StreamsRepository.cancelLoading()
-                        openExternalPlayback(playerLaunch)
+                        coroutineScope.launch {
+                            val launched = openExternalPlayback(playerLaunch)
+                            StreamsRepository.consumeAutoPlay()
+                            if (launched && StreamPickerController.request.value?.launchId == request.launchId) {
+                                StreamPickerController.close(clearStreams = false)
+                            }
+                        }
                         return@LaunchedEffect
                     }
                     StreamsRepository.consumeAutoPlay()
@@ -6537,13 +6558,6 @@ private fun MainAppContent(
                     // where the list is still the way to try another source.
                     StreamPickerController.close(clearStreams = false)
                     navController.navigateToPlayer(playerLaunch)
-                }
-
-                // Hide overlay when reuse navigated to external player (prevents reload from showing it again)
-                LaunchedEffect(reuseNavigated) {
-                    if (reuseNavigated) {
-                        StreamsRepository.setOverlayVisible(false)
-                    }
                 }
 
                 val streamsOnBack: () -> Unit = { StreamPickerController.close() }

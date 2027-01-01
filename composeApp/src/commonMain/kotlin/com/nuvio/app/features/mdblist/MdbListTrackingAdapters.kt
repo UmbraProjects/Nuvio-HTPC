@@ -139,6 +139,7 @@ internal object MdbListScrobbleAdapter : TrackingScrobbler {
 
 internal object MdbListWatchedAdapter : TrackingWatchedProvider {
     override val providerId: TrackingProviderId = TrackingProviderId.MDBLIST
+    override val alwaysReturnsFullHistory: Boolean = true
 
     override fun invalidateChangeDetection() {
         MdbListSyncRepository.clearLocalState()
