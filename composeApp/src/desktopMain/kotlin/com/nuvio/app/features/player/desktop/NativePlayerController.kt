@@ -1582,7 +1582,7 @@ internal class NativePlayerController(
         val current = handle.takeIf { it != 0L } ?: return false
         NativePlayerBridge.runJavaScript(
             current,
-            "window.nuvioTriggerPauseOverlayXRay && window.nuvioTriggerPauseOverlayXRay()",
+            "window.nuvioTriggerPauseOverlayXRay && window.nuvioTriggerPauseOverlayXRay(true)",
         )
         return true
     }
@@ -2648,6 +2648,14 @@ internal class NativePlayerController(
         return CapturedVideoFrame(width = width, height = height, rgba = rgba)
     }
 
+    override suspend fun captureVideoFramesAt(positionsMs: List<Long>, width: Int, height: Int): List<CapturedVideoFrame?> {
+        val source = pendingSource?.takeIf { handle != 0L && !disposed && !SeekThumbnailRateLimitGate.isSuppressed() }
+            ?: return positionsMs.map { null }
+        // As the seek thumbnails: a built-in Usenet session is read without its read-ahead.
+        val url = com.nuvio.app.features.usenet.UsenetEngineUrls.preview(source.sourceUrl) ?: source.sourceUrl
+        return SideFrameGrabber.grab(url, source.headerLines, positionsMs, width, height)
+    }
+
     override fun decodeSpeechSpot(startSeconds: Double, durationSeconds: Double): FloatArray? {
         val current = handle.takeIf { it != 0L } ?: return null
         val directory = File(System.getProperty("java.io.tmpdir"), "nuvio-autosync").apply { mkdirs() }
@@ -3656,6 +3664,10 @@ internal fun PlayerControlsState.toControlsJson(
         append(',')
         appendJsonArrayField("pauseOverlayCast", pauseOverlay.pauseOverlayCast) { appendCastItemJson(it) }
         append(',')
+        append("\"pauseOverlayXRayPanel\":").append(pauseOverlay.pauseOverlayXRayPanel.ifEmpty { "null" })
+        append(',')
+        appendJsonField("pauseOverlayXRayNote", pauseOverlay.pauseOverlayXRayNote)
+        append(',')
         appendJsonField("resizeModeLabel", resizeModeLabel)
         append(',')
         appendJsonField("playbackSpeedLabel", playbackSpeedLabel)
@@ -4594,6 +4606,10 @@ private fun StringBuilder.appendCastItemJson(item: PlayerControlCastItem) {
     if (item.inScene) {
         append(',')
         appendJsonField("inScene", true)
+    }
+    if (item.card >= 0) {
+        append(',')
+        appendJsonField("card", item.card)
     }
     append('}')
 }

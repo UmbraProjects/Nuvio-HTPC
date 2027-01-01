@@ -105,6 +105,7 @@ const pauseStatusTime = document.getElementById("pauseStatusTime");
 const pauseStatusDuration = document.getElementById("pauseStatusDuration");
 const pauseXRayButton = document.getElementById("pauseXRayButton");
 const pauseXRayButtonLabel = document.getElementById("pauseXRayButtonLabel");
+const pauseXRayNote = document.getElementById("pauseXRayNote");
 const pauseWatchingLabel = document.getElementById("pauseWatchingLabel");
 const pauseLogo = document.getElementById("pauseLogo");
 const pauseTitle = document.getElementById("pauseTitle");
@@ -492,6 +493,8 @@ let state = {
   downloadSubtitleLabel: "Download subtitle",
   autoSyncedSubtitleLabel: "Synced by Auto Sync",
   pauseOverlayCast: [],
+  pauseOverlayXRayPanel: null,
+  pauseOverlayXRayNote: "",
   noneLabel: "None",
   fetchSubtitlesLabel: "Tap to fetch subtitles",
   subtitleDelayLabel: "Subtitle Delay",
@@ -1948,7 +1951,9 @@ const renderPauseCast = () => {
       ? hudText("player_hud_xray_in_scene", "In scene")
       : hudText("player_hud_xray_cast", "Cast");
   }
-  const key = JSON.stringify(cast.map(member => [member.name, member.role, member.photo, Boolean(member.inScene)]));
+  const opens = member => xrayCardOpens(xrayPanelCards()[Number(member.card ?? -1)]);
+  const key = JSON.stringify(cast.map(member =>
+    [member.name, member.role, member.photo, Boolean(member.inScene), member.card, opens(member)]));
   if (key === pauseCastRenderKey) return;
   pauseCastRenderKey = key;
   const nodes = [];
@@ -2008,6 +2013,13 @@ const renderPauseCast = () => {
       text.appendChild(role);
     }
     row.appendChild(text);
+    if (opens(member)) {
+      row.classList.add("opens");
+      row.addEventListener("click", event => {
+        event.stopPropagation();
+        openXRayPanel(Number(member.card));
+      });
+    }
     nodes.push(row);
   }
   pauseCastList.replaceChildren(...nodes);
@@ -2108,8 +2120,12 @@ const renderPauseMetadataOverlay = showOpening => {
     if (pauseXRayButtonLabel) {
       pauseXRayButtonLabel.textContent = scanning
         ? hudText("player_hud_xray_scanning", "Scanning\u2026")
-        : hudText("player_hud_xray_identify_cast", "Identify Cast (X)");
+        : scanned && xrayPanelCards().length > 0
+          ? hudText("player_hud_xray_whos_who", "Who's who (X)")
+          : hudText("player_hud_xray_identify_cast", "Identify Cast (X)");
     }
+    pauseXRayNote.textContent = state.pauseOverlayXRayNote || "";
+    pauseXRayNote.hidden = !(showXRayAction && scanned && pauseXRayNote.textContent);
   }
   pauseMetadataOverlay.classList.toggle("visible", showOverlay);
   pauseMetadataOverlay.setAttribute("aria-hidden", showOverlay ? "false" : "true");
@@ -2126,8 +2142,9 @@ const suppressPauseMetadataForPlaybackInteraction = () => {
 };
 
 // Explicit Online X-Ray trigger (button, X key, or Diagnostics menu): opens the pause overlay
-// right away instead of making the viewer wait out the 4-second pause-card delay.
-window.nuvioTriggerPauseOverlayXRay = () => {
+// right away instead of making the viewer wait out the 4-second pause-card delay. Once the scene is
+// scanned, the same press opens who's who. [fromKeys]: the app saw the key, not this page.
+window.nuvioTriggerPauseOverlayXRay = (fromKeys = false) => {
   const durationMs = Math.max(0, Number(state.durationMs) || 0);
   if (
     activeModal ||
@@ -2141,6 +2158,11 @@ window.nuvioTriggerPauseOverlayXRay = () => {
     return false;
   }
   if (contextMenuOpen) closeContextMenu();
+  if (fromKeys) lastHudInput = "keyboard";
+  if ((state.pauseOverlayXRayScanned || state.pauseOverlayXRayScanning) && xrayPanelCards().length > 0) {
+    openXRayPanel();
+    return true;
+  }
   window.clearTimeout(pauseMetadataTimer);
   pauseMetadataTimer = 0;
   pauseMetadataReady = true;
@@ -2151,6 +2173,163 @@ window.nuvioTriggerPauseOverlayXRay = () => {
   send("scanPauseOverlayXRay", 0);
   return true;
 };
+
+// ---- Online X-Ray: who's who in the paused scene ----------------------------------------------
+// The server sends cards and this draws whatever they have, so it needs nothing new when the server
+// learns something: a picture, a name and a line, sometimes a second picture for the corner, small
+// print, what pressing the card opens (a face it isn't sure about, next to whoever it could be), and
+// buttons ("That's not them"), which Kotlin takes back to the server by their number.
+const xrayModal = document.getElementById("xrayModal");
+const xrayPanel = document.getElementById("xrayPanel");
+const xrayTitle = document.getElementById("xrayTitle");
+const xrayView = document.getElementById("xrayView");
+const xrayActions = document.getElementById("xrayActions");
+const xrayCredit = document.getElementById("xrayCredit");
+const xrayBackButton = document.getElementById("xrayBackButton");
+const xrayCloseButton = document.getElementById("xrayCloseButton");
+let xrayPath = []; // the names of the cards that are open, one inside the other
+let xrayLeft = ""; // the card just closed, where the keys go on
+let xrayRenderKey = "";
+
+const xrayCardList = holder => (Array.isArray(holder?.cards) ? holder.cards : []);
+const xrayPanelCards = () => xrayCardList(state.pauseOverlayXRayPanel);
+const xrayCardOpens = card => Boolean(card && (card.open || (Array.isArray(card.buttons) && card.buttons.length > 0)));
+const openXRayCard = () => {
+  let card = null;
+  let cards = xrayPanelCards();
+  for (const name of xrayPath) {
+    card = cards.find(candidate => candidate.name === name);
+    if (!card) return null;
+    cards = xrayCardList(card.open);
+  }
+  return card;
+};
+
+const xrayPhoto = (address, name, className) => {
+  const initials = () => {
+    const badge = document.createElement("span");
+    badge.className = className;
+    badge.setAttribute("aria-hidden", "true");
+    badge.textContent = castInitials(name);
+    return badge;
+  };
+  const url = String(address || "").trim();
+  if (!url) return initials();
+  const photo = document.createElement("img");
+  photo.className = className;
+  photo.alt = "";
+  photo.decoding = "async";
+  photo.addEventListener("error", () => photo.replaceWith(initials()), { once: true });
+  photo.src = url;
+  return photo;
+};
+
+const xrayCardElement = card => {
+  const opens = xrayCardOpens(card);
+  const element = document.createElement(opens ? "button" : "div");
+  if (opens) element.type = "button";
+  element.className = "xray-card";
+  element.appendChild(xrayPhoto(card.picture, card.name, "xray-card-photo"));
+  if (card.small) {
+    const small = document.createElement("img");
+    small.className = "xray-card-small";
+    small.alt = "";
+    small.addEventListener("error", () => small.remove(), { once: true });
+    small.src = card.small;
+    element.appendChild(small);
+  }
+  const text = document.createElement("span");
+  text.className = "xray-card-text";
+  [["name", card.name], ["line", card.line], ["note", card.note]].forEach(([part, value]) => {
+    if (!String(value || "").trim()) return;
+    const row = document.createElement("span");
+    row.className = `xray-card-${part}`;
+    row.textContent = value;
+    text.appendChild(row);
+  });
+  element.appendChild(text);
+  if (opens) {
+    if (card.name === xrayLeft) element.dataset.navFirst = "";
+    element.addEventListener("click", event => {
+      event.stopPropagation();
+      xrayPath = [...xrayPath, card.name];
+      renderXRayModal();
+    });
+  }
+  return element;
+};
+
+const renderXRayModal = () => {
+  const panel = state.pauseOverlayXRayPanel;
+  xrayPanel.classList.toggle("busy", Boolean(state.pauseOverlayXRayScanning));
+  // The card may be gone since the last answer, as after "That's not them".
+  if (xrayPath.length > 0 && !openXRayCard()) xrayPath = [];
+  const key = JSON.stringify([panel, xrayPath]);
+  if (key === xrayRenderKey) return;
+  xrayRenderKey = key;
+  const card = openXRayCard();
+  xrayTitle.textContent = card
+    ? (card.open?.heading || card.name)
+    : (panel?.heading || hudText("player_hud_xray_in_scene", "In scene"));
+  xrayBackButton.hidden = !card;
+  xrayView.classList.toggle("opened", Boolean(card));
+  if (card) {
+    const nodes = xrayCardList(card.open).map(xrayCardElement);
+    if (card.open?.picture) nodes.unshift(xrayPhoto(card.open.picture, card.name, "xray-scene-face"));
+    // A card that opens nothing of its own: itself, larger, above its buttons.
+    if (nodes.length === 0) nodes.push(xrayCardElement({ ...card, open: null, buttons: [] }));
+    xrayView.replaceChildren(...nodes);
+  } else {
+    xrayView.replaceChildren(...xrayCardList(panel).map(xrayCardElement));
+  }
+  xrayView.scrollLeft = 0;
+  xrayActions.replaceChildren(...(card && Array.isArray(card.buttons) ? card.buttons : []).map((button, index) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.className = "panel-button";
+    element.textContent = button.name;
+    if (index === 0) element.dataset.navFirst = "";
+    element.addEventListener("click", event => {
+      event.stopPropagation();
+      if (!state.pauseOverlayXRayScanning) send("pressXRayButton", Number(button.id));
+    });
+    return element;
+  }));
+  xrayActions.hidden = xrayActions.childElementCount === 0;
+  xrayCredit.textContent = panel?.credit || "";
+  xrayCredit.hidden = !panel?.credit;
+  if (!card && !xrayView.querySelector("[data-nav-first]")) {
+    const first = xrayView.querySelector("button");
+    if (first) first.dataset.navFirst = "";
+  }
+};
+
+const openXRayPanel = (index = -1) => {
+  const card = xrayPanelCards()[index];
+  xrayPath = card ? [card.name] : [];
+  xrayLeft = "";
+  xrayRenderKey = "";
+  openPlayerModal("xray");
+  if (lastHudInput === "keyboard") enterBarNav();
+};
+
+// Back to all cards. False if none is open.
+const leaveXRayCard = () => {
+  if (activeModal !== "xray" || xrayPath.length === 0) return false;
+  xrayLeft = xrayPath[xrayPath.length - 1];
+  xrayPath = xrayPath.slice(0, -1);
+  renderXRayModal();
+  return true;
+};
+
+xrayBackButton.addEventListener("click", event => {
+  event.stopPropagation();
+  leaveXRayCard();
+});
+xrayCloseButton.addEventListener("click", event => {
+  event.stopPropagation();
+  closePlayerModal(true);
+});
 
 if (pauseXRayButton) {
   pauseXRayButton.addEventListener("pointerdown", event => event.stopPropagation());
@@ -3087,6 +3266,7 @@ const modalByName = {
   p2pConsent: p2pConsentModal,
   party: partyModal,
   iptvChannels: iptvChannelModal,
+  xray: xrayModal,
 };
 const modalElements = Object.values(modalByName);
 const modalCloseTimers = new Map();
@@ -3147,6 +3327,8 @@ const notifyModalClosed = (closingModal, notifyDismiss) => {
   if (closingModal === "streamInfo") {
     send("streamInfoClosed", 0);
   }
+  // Back to the pause overlay it was opened from, not to the controls.
+  if (closingModal === "xray") exitBarNav();
   if (closingModal === "iptvChannels") {
     resetIptvSearch();
     if (document.activeElement === iptvSearchInput) focusShortcutRoot();
@@ -6385,6 +6567,7 @@ const renderActiveModal = () => {
   if (activeModal === "p2pConsent") renderP2pConsentModal();
   if (activeModal === "party") renderPartyModal();
   if (activeModal === "streamInfo") renderStreamInfoModal();
+  if (activeModal === "xray") renderXRayModal();
   if (menuStreamInfoOpen()) renderMenuStreamInfo();
 };
 
@@ -9309,6 +9492,7 @@ const barNavDefault = (scope, list) => {
     if (play && list.includes(play)) return play;
   }
   return list.find(element =>
+    "navFirst" in element.dataset ||
     element.classList.contains("selected") ||
     element.getAttribute("aria-selected") === "true" ||
     element.getAttribute("aria-checked") === "true") || list[0] || null;
@@ -9444,6 +9628,7 @@ const handleBarNavKey = code => {
     }
     if (contextMenuOpen) closeContextMenu();
     else if (colorGradePanelOpen) setColorGradePanelOpen(false);
+    else if (leaveXRayCard()) setBarNavFocus(null);
     else if (activeModal) closePlayerModal(true);
     else if (actionOverflowOpen) setActionOverflowOpen(false);
     else {
@@ -10089,6 +10274,8 @@ window.playerControls = nextState => {
   const partyPanelToken = Number(currentParty().openPanelToken) || 0;
   // A stream swap rebuilds this HUD with every panel closed; let Kotlin stop building stream info.
   if (state.streamInfo && activeModal !== "streamInfo" && !menuStreamInfoOpen()) send("streamInfoClosed", 0);
+  // Playing on, or nobody left on the cards.
+  if (activeModal === "xray" && xrayPanelCards().length === 0) closePlayerModal(false);
   if (!isFirstPlayerControls && partyPanelToken !== previousPartyPanelToken && activeModal !== "party") {
     openPartyModal();
   }
@@ -10576,6 +10763,7 @@ function handleMouseBack() {
     closeContextMenu();
     return;
   }
+  if (leaveXRayCard()) return;
   if (activeModal) {
     closePlayerModal(true);
     focusShortcutRoot();
@@ -10652,6 +10840,7 @@ document.addEventListener("keydown", event => {
   }
   if (event.key === "Escape" && activeModal) {
     event.preventDefault();
+    if (leaveXRayCard()) return;
     closePlayerModal(true);
     focusShortcutRoot();
     return;

@@ -152,6 +152,7 @@ private val hudLabelResources: Map<String, StringResource> = mapOf(
     "player_hud_dv_mode_switch" to Res.string.player_hud_dv_mode_switch,
     "player_hud_xray_identify_cast" to Res.string.player_hud_xray_identify_cast,
     "player_hud_xray_scanning" to Res.string.player_hud_xray_scanning,
+    "player_hud_xray_whos_who" to Res.string.player_hud_xray_whos_who,
     "player_hud_xray_in_scene" to Res.string.player_hud_xray_in_scene,
     "player_hud_xray_cast" to Res.string.player_hud_xray_cast,
     "player_hud_xray_scene_cast" to Res.string.player_hud_xray_scene_cast,

@@ -64,6 +64,14 @@ interface PlayerEngineController {
      */
     fun captureVideoFrame(maxSide: Int = 640): CapturedVideoFrame? = null
 
+    /**
+     * Frames from other seconds of the playing stream, each [width] x [height], for Online X-Ray: whoever looks away now
+     * often faces the camera a few seconds before or after. A second, silent player takes them, so the video on screen
+     * doesn't move; it opens the stream once more. A frame it can't take is null, as all are where this isn't supported.
+     */
+    suspend fun captureVideoFramesAt(positionsMs: List<Long>, width: Int, height: Int): List<CapturedVideoFrame?> =
+        positionsMs.map { null }
+
     fun configureIosVideoOutput(settings: PlayerSettingsUiState) {}
 
     /**
@@ -300,6 +308,10 @@ data class PlayerPauseOverlayState(
     val pauseOverlayXRayScanned: Boolean = false,
     // Top-billed cast for the pause overlay's bottom cast dock; empty hides it.
     val pauseOverlayCast: List<PlayerControlCastItem> = emptyList(),
+    // Online X-Ray's cards as JSON, once one of them opens something; empty hides the panel.
+    val pauseOverlayXRayPanel: String = "",
+    // What Online X-Ray says when a scan found nobody.
+    val pauseOverlayXRayNote: String = "",
 )
 
 /** Fixed HUD captions: buttons, panel titles and dialogs (subtitle and submit-intro captions have their own groups). */
@@ -828,6 +840,8 @@ data class PlayerControlCastItem(
     val role: String = "",
     val photo: String = "",
     val inScene: Boolean = false,
+    /** Their card in [PlayerPauseOverlayState.pauseOverlayXRayPanel], or -1. */
+    val card: Int = -1,
 )
 
 data class PlayerControlAddonSubtitleItem(
