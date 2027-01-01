@@ -124,6 +124,15 @@ private fun ImageSource.stableIdentity(options: Options): String? {
     return "$name|$sizeBytes"
 }
 
+/**
+ * Stable identity once the body has been read (so its length is known) and the request carried an
+ * explicit disk cache key. Produces the exact same key as [stableIdentity] when Coil later serves
+ * the same request from disk, avoiding a duplicate decode and cache entry after the first network
+ * fetch.
+ */
+internal fun stableIdentityForBytes(diskCacheKey: String?, sizeBytes: Long): String? =
+    diskCacheKey?.let { "$it|$sizeBytes" }
+
 /** Content hash, for sources with no stable identity. ~1.5 ms on a 16.6 MB file. */
 private fun ByteArray.contentKey(): String = "$size:${CRC32().apply { update(this@contentKey) }.value}"
 
@@ -169,7 +178,7 @@ private const val MaxDecodedBytes = 64L * 1024 * 1024
 // up to 64 MB of decoded frames, so a long browsing session over lots of animated art grew heap
 // without bound. Bound it to a byte budget with LRU eviction instead; the worst that eviction
 // costs is a re-decode of a tile the user scrolls back to after a long absence.
-private val decodedImageCache = DecodedImageCache
+private val decodedImageCache = DecodedAnimationCache()
 
 /**
  * How many bytes of decoded animation frames to keep, as a fraction of *physical* RAM.
@@ -269,9 +278,9 @@ private fun availablePhysicalMemoryBytes(): Long? = runCatching {
 }.getOrNull()?.takeIf { it > 0L }
 
 /** Bytes of decoded animation frames held now, for the memory diagnostics. */
-internal fun decodedAnimationCacheBytes(): Long = DecodedImageCache.sizeBytes()
+internal fun decodedAnimationCacheBytes(): Long = decodedImageCache.sizeBytes()
 
-private object DecodedImageCache {
+internal class DecodedAnimationCache(
     /**
      * The most this cache may hold on this machine, decided once from total RAM.
      *
@@ -283,8 +292,9 @@ private object DecodedImageCache {
      * scroll (18 hits, 522 misses) with every miss costing 2.5-5.5 s; a miss now costs ~150 ms and
      * the still image underneath covers it.
      */
-    private val CEILING_BYTES: Long = animatedImageCacheCeilingBytes()
-
+    private val ceilingBytes: Long = animatedImageCacheCeilingBytes(),
+    private val availableMemory: () -> Long? = ::availablePhysicalMemoryBytes,
+) {
     // accessOrder=true makes iteration return least-recently-used first, so eviction is true LRU.
     private val map = object : LinkedHashMap<String, SkiaAnimatedImage>(16, 0.75f, true) {}
     private var currentBytes = 0L
@@ -300,10 +310,33 @@ private object DecodedImageCache {
     fun sizeBytes(): Long = currentBytes
 
     @Synchronized
+    fun entryCount(): Int = map.size
+
+    @Synchronized
     fun put(key: String, image: SkiaAnimatedImage) {
         map.put(key, image)?.let { currentBytes -= it.size }
         currentBytes += image.size
         evictDownTo(budgetBytes())
+    }
+
+    /**
+     * Moves an existing entry from [fromKey] to [toKey] without duplicating its frames or byte
+     * accounting, returning the entry if found.
+     *
+     * Handles the transition from a source with no pre-read identity (such as a first network fetch
+     * without an explicit `diskCacheKey`, stored under its content hash) to the same bytes served
+     * from disk on a later scroll (keyed by `path|size`). Re-keying lets subsequent loads hit the
+     * zero-read fast path under [toKey] instead of re-decoding and holding two copies in memory.
+     */
+    @Synchronized
+    fun promote(fromKey: String, toKey: String): SkiaAnimatedImage? {
+        if (fromKey == toKey) return map[toKey]
+        val existing = map.remove(fromKey) ?: return null
+        currentBytes -= existing.size
+        map.put(toKey, existing)?.let { currentBytes -= it.size }
+        currentBytes += existing.size
+        evictDownTo(budgetBytes())
+        return existing
     }
 
     /**
@@ -336,8 +369,8 @@ private object DecodedImageCache {
      * on a machine already short of memory.
      */
     private fun budgetBytes(): Long {
-        val ceiling = if (backgroundMode) MinCacheBudgetBytes else CEILING_BYTES
-        val available = availablePhysicalMemoryBytes() ?: return ceiling
+        val ceiling = if (backgroundMode) MinCacheBudgetBytes else ceilingBytes
+        val available = availableMemory() ?: return ceiling
         val spareCeiling = currentBytes + available - AvailableMemoryHeadroomBytes
         return minOf(ceiling, spareCeiling).coerceAtLeast(MinCacheBudgetBytes)
     }
@@ -360,7 +393,7 @@ private object DecodedImageCache {
  * Keeping the smaller limit active also bounds decodes already in flight when trimming started.
  */
 internal fun limitDecodedAnimationCache(restricted: Boolean) {
-    DecodedImageCache.setBackgroundMode(restricted)
+    decodedImageCache.setBackgroundMode(restricted)
 }
 
 /**
@@ -451,9 +484,10 @@ private val AnimatedDecodeFlights = SingleFlight<SkiaAnimatedImage>()
 internal class AnimatedSkiaImageDecoder(
     private val codec: Codec,
     private val cacheKey: String,
+    private val cache: DecodedAnimationCache = decodedImageCache,
 ) : Decoder {
     override suspend fun decode(): DecodeResult {
-        decodedImageCache.get(cacheKey)?.let { cached ->
+        cache.get(cacheKey)?.let { cached ->
             codec.close()
             return DecodeResult(image = cached, isSampled = true)
         }
@@ -483,7 +517,7 @@ internal class AnimatedSkiaImageDecoder(
      */
     private fun decodeFrames(): SkiaAnimatedImage? {
         val decodeStartedAtMs = System.currentTimeMillis()
-        decodedImageCache.get(cacheKey)?.let { cached ->
+        cache.get(cacheKey)?.let { cached ->
             codec.close()
             return cached
         }
@@ -541,6 +575,7 @@ internal class AnimatedSkiaImageDecoder(
                 durations[i] = framesInfo.getOrNull(i)?.duration?.coerceAtLeast(20) ?: 100
             }
         } finally {
+            sharedBitmap.close()
             codec.close()
         }
 
@@ -553,17 +588,19 @@ internal class AnimatedSkiaImageDecoder(
             // otherwise index past the end once the clock passed the last decoded frame.
             frameDurationsMs = durations.copyOf(frames.size),
         )
-        decodedImageCache.put(cacheKey, image)
+        cache.put(cacheKey, image)
         animatedImageLog.i {
             "decoded $scaledWidth x $scaledHeight (source ${width}x$height) frames=$frameCount " +
                 "in ${System.currentTimeMillis() - decodeStartedAtMs}ms " +
-                "(readPixels=${readPixelsMs}ms scale=${scaleMs}ms) ${decodedImageCache.stats()}"
+                "(readPixels=${readPixelsMs}ms scale=${scaleMs}ms) ${cache.stats()}"
         }
 
         return image
     }
 
-    class Factory : Decoder.Factory {
+    class Factory(
+        private val cache: DecodedAnimationCache = decodedImageCache,
+    ) : Decoder.Factory {
         /**
          * Decides whether this decoder wants the image, doing as little reading as it can.
          *
@@ -594,8 +631,8 @@ internal class AnimatedSkiaImageDecoder(
             val identity = source.stableIdentity(options)
             if (identity != null) {
                 if (NonAnimatedKeys.contains(identity)) return null
-                decodedImageCache.get(identity)?.let { cached ->
-                    animatedImageLog.d { "decode-cache HIT key=$identity (no read) ${decodedImageCache.stats()}" }
+                cache.get(identity)?.let { cached ->
+                    animatedImageLog.d { "decode-cache HIT key=$identity (no read) ${cache.stats()}" }
                     return cachedHit(cached)
                 }
             }
@@ -608,24 +645,28 @@ internal class AnimatedSkiaImageDecoder(
             } catch (e: Exception) {
                 return null
             }
-            val cacheKey = identity ?: bytes.contentKey()
+            val contentKey = bytes.contentKey()
+            val cacheKey = identity
+                ?: stableIdentityForBytes(options.diskCacheKey, bytes.size.toLong())
+                ?: contentKey
             val readElapsedMs = System.currentTimeMillis() - readStartedAtMs
 
-            if (identity == null) {
-                // No stable identity, so neither lookup could happen before the read. Both still
-                // pay off: they skip building a Codec and parsing its frame count.
-                if (NonAnimatedKeys.contains(cacheKey)) return null
-                decodedImageCache.get(cacheKey)?.let { cached ->
-                    animatedImageLog.d {
-                        "decode-cache HIT key=$cacheKey ${bytes.size / 1024}KB readMs=$readElapsedMs " +
-                            decodedImageCache.stats()
-                    }
-                    return cachedHit(cached)
+            if (NonAnimatedKeys.contains(cacheKey) || NonAnimatedKeys.contains(contentKey)) {
+                NonAnimatedKeys.add(cacheKey)
+                return null
+            }
+            val cached = cache.get(cacheKey)
+                ?: cache.promote(fromKey = contentKey, toKey = cacheKey)
+            if (cached != null) {
+                animatedImageLog.d {
+                    "decode-cache HIT key=$cacheKey ${bytes.size / 1024}KB readMs=$readElapsedMs " +
+                        cache.stats()
                 }
+                return cachedHit(cached)
             }
             animatedImageLog.d {
                 "decode-cache MISS key=$cacheKey ${bytes.size / 1024}KB readMs=$readElapsedMs " +
-                    decodedImageCache.stats()
+                    cache.stats()
             }
 
             val codec = try {
@@ -639,7 +680,7 @@ internal class AnimatedSkiaImageDecoder(
                 NonAnimatedKeys.add(cacheKey)
                 return null
             }
-            return AnimatedSkiaImageDecoder(codec, cacheKey)
+            return AnimatedSkiaImageDecoder(codec, cacheKey, cache)
         }
     }
 
